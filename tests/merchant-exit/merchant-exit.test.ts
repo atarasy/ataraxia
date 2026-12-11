@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { call, createConformingOffer, decide, freshHousehold, presenter } from "../lib/probe.js";
+import { randomUUID } from "node:crypto";
+import { call, createConformingOffer, decide, freshHousehold, HAS_PHYSICAL, presenter } from "../lib/probe.js";
 
 /**
  * Clauses 5 and 43, and specification §14.1.
@@ -110,17 +111,19 @@ describe("merchant-exit: a shop leaves with its ledgers (clauses 5, 43, §14.1)"
     // A fresh household: the one above has been offered every product, and a
     // presenter with nothing new for a household makes it no offer (§5.1).
     // The export is the presenter's, so a second household belongs in it.
-    const placed = await createConformingOffer({
-      household: freshHousehold(),
-      binding: "physical",
-    });
-    await call("POST", `/offers/${placed.id}/present`, {});
-    const [head, ...tail] = placed.candidates;
-    const collected = await call("POST", `/offers/${placed.id}/recovery`, {
-      returned: tail.map((c) => c.id),
-      consumed: [head!.id],
-    });
-    expect(collected.status).toBe(200);
+    if (HAS_PHYSICAL) {
+      const placed = await createConformingOffer({
+        household: freshHousehold(),
+        binding: "physical",
+      });
+      await call("POST", `/offers/${placed.id}/present`, {});
+      const [head, ...tail] = placed.candidates;
+      const collected = await call("POST", `/offers/${placed.id}/recovery`, {
+        returned: tail.map((c) => c.id),
+        consumed: [head!.id],
+      });
+      expect(collected.status).toBe(200);
+    }
 
     const exported = await call("GET", `/presenters/${encodeURIComponent(who)}/export`);
     expect(exported.status).toBe(200);
@@ -129,7 +132,8 @@ describe("merchant-exit: a shop leaves with its ledgers (clauses 5, 43, §14.1)"
       settlements: { offer: string }[];
       recoveries: unknown[];
     };
-    expect(shop.recoveries.length).toBeGreaterThan(0);
+    expect(Array.isArray(shop.recoveries)).toBe(true);
+    if (HAS_PHYSICAL) expect(shop.recoveries.length).toBeGreaterThan(0);
     // Every offer that settled is answered for in the export.
     expect(shop.settlements.length).toBeGreaterThan(0);
     expect(shop.settlements.some((s) => s.offer === offer.id)).toBe(true);
@@ -141,22 +145,28 @@ describe("merchant-exit: a shop leaves with its ledgers (clauses 5, 43, §14.1)"
     // failed, finding the private one. Clause 27: a line reaches the
     // merchant only when the writer shared it.
     const who = await presenter();
-    const offer = await createConformingOffer();
+    const author = household();
+    const offer = await createConformingOffer({ household: author });
     const [a, b] = offer.candidates;
-    await call("POST", `/candidates/${a!.id}/note`, {
-      author: household(),
-      text: "a line the maker may read",
-      shared_with: ["merchant"],
+    const sharedText = `shared ${randomUUID()}`;
+    const privateText = `private ${randomUUID()}`;
+    const shared = await call("POST", `/candidates/${a!.id}/note`, {
+      author, text: sharedText, shared_with: ["merchant"],
     });
-    await call("POST", `/candidates/${b!.id}/note`, {
-      author: household(),
-      text: "a line kept to myself",
-      shared_with: [],
+    expect(shared.status).toBe(201);
+    const kept = await call("POST", `/candidates/${b!.id}/note`, {
+      author, text: privateText, shared_with: [],
     });
+    expect(kept.status).toBe(201);
+    const positive = await call("GET", `/candidates/${a!.id}/note?as=merchant`);
+    expect(positive.status).toBe(200);
+    expect((positive.body as { notes: { text: string }[] }).notes).toContainEqual(
+      expect.objectContaining({ text: sharedText }),
+    );
     const exported = await call("GET", `/presenters/${encodeURIComponent(who)}/export`);
-    const notes = (exported.body as { notes: { text: string }[] }).notes;
-    const texts = notes.map((n) => n.text);
-    expect(texts).toContain("a line the maker may read");
-    expect(texts).not.toContain("a line kept to myself");
+    expect(exported.status).toBe(200);
+    const { notes } = exported.body as { notes: { text: string }[] };
+    expect(notes.map((note) => note.text)).toContain(sharedText);
+    expect(JSON.stringify(exported.body).includes(privateText)).toBe(false);
   });
 });

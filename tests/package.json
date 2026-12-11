@@ -5,7 +5,8 @@
   "description": "Conformance probes for the Ataraxia constitution, run over HTTP against any implementation.",
   "license": "MIT",
   "type": "module",
+  "packageManager": "bun@1.4.5",
   "scripts": {
-    "test": "bun test absence floor silence lineage opacity binding machine"
+    "test": "bun --no-env-file run conformance.ts"
   }
 }

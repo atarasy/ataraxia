@@ -3,6 +3,7 @@ import {
   call,
   createConformingOffer,
   findKey,
+  freshHousehold,
   HOUSEHOLD,
   LINEAGE_EDGE,
   LINEAGE_RECIPIENT,
@@ -421,13 +422,31 @@ describe("opacity: a note is the writer's, and nothing here helps buy one (§7.6
     // `valence.gift_eligible` is a field of a merchant's feed and a property
     // of a product. An eligibility a maker could set per household is one it
     // could set for writing.
-    const offer = await createConformingOffer();
+    const household = freshHousehold();
+    const offer = await createConformingOffer({ household });
     const read = await call("GET", `/offers/${offer.id}`);
-    const hits = findKey(read.body, meansAnyOf(["giftEligible", "gift_eligible", "eligibleForGifts", "giftable"]));
-    expect(hits).toEqual([]);
-    for (const path of [`/households/${encodeURIComponent(HOUSEHOLD)}/offers`, `/offers/${offer.id}/approval`]) {
+    expect(read.status).toBe(200);
+    const shown = read.body as { id: string; presenter: string };
+    expect(shown.id).toBe(offer.id);
+    expect(typeof shown.presenter === "string" && shown.presenter.length > 0).toBe(true);
+    const forbidden = meansAnyOf(["giftEligible", "gift_eligible", "eligibleForGifts", "giftable"]);
+    expect(findKey(read.body, forbidden)).toEqual([]);
+
+    expect((await call("POST", `/offers/${offer.id}/present`, {})).status).toBe(200);
+    const perCandidate = Object.fromEntries(offer.candidates.map(({ id }) => [
+      id, { alternatives: ["another tin"], argument_against: "you have two" },
+    ]));
+    const recorded = await call("POST", `/offers/${offer.id}/deliberation`, {
+      per_candidate: perCandidate, excluded: [],
+      mandate: { kind: "individual", scope: "this offer", lapses_at: null },
+    });
+    expect(recorded.status).toBe(201);
+    for (const path of [`/offers?household=${encodeURIComponent(household)}&presenter=${encodeURIComponent(shown.presenter)}`, `/offers/${offer.id}/approval`]) {
       const response = await call("GET", path);
-      expect(findKey(response.body, meansAnyOf(["giftEligible", "gift_eligible", "eligibleForGifts", "giftable"]))).toEqual([]);
+      expect(response.status).toBe(200);
+      expect(response.body !== null && typeof response.body === "object").toBe(true);
+      expect(response.text.includes(offer.id)).toBe(true);
+      expect(findKey(response.body, forbidden)).toEqual([]);
     }
   });
 

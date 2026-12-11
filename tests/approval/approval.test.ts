@@ -9,6 +9,7 @@ import {
   createConformingOffer,
   decide,
   findKey,
+  keyForOffer,
   mandateOf,
   meansAnyOf,
   nameOf,
@@ -339,7 +340,7 @@ describe("approval: a passkey confirms by challenge (§10.5)", () => {
       candidate: c.id,
       valence: "returned" as const,
     }));
-    const elsewhere = assertDecisions("some-other-offer", decisions);
+    const elsewhere = assertDecisions("some-other-offer", decisions, { key: keyForOffer(offer.id) });
     const response = await call("POST", `/offers/${offer.id}/decisions`, {
       decisions,
       assertion: elsewhere,

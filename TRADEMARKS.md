@@ -15,7 +15,7 @@ will hold them.
 ## What you may do without permission
 
 - State that your implementation **conforms to Ataraxia**, once it passes the
-  public conformance tests. This is the intended use of the mark and needs no
+  complete [public conformance run](tests/README.md#running) for its declared fixture profile. This is the intended use of the mark and needs no
   licence beyond passing.
 - Refer to these projects by name in prose, comparison, criticism, research and
   reporting. Nominative use is not restricted.

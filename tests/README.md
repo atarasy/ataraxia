@@ -14,7 +14,7 @@ So these tests are not a certificate of good conduct. They check the parts of th
 
 ## Suites
 
-All ten are written. Three were not in the original scoping and came from
+Fourteen suites are written. Three were not in the original scoping and came from
 reading the clause list inward rather than outward from the probes, which is
 the direction that finds what nothing checks: `lineage/` for clause 22,
 `binding/` because `lost` is reachable only through the physical binding, and
@@ -51,12 +51,13 @@ the founder's decision, so a note that names a mutation is historical.
 
 The probes talk to an implementation over HTTP and import nothing from it, so
 the implementation may be written in any language. Everything they need arrives
-as thirty environment variables:
+through the fixture settings below. Use dedicated signing keys, accounts and data on disposable hosts. The probes write records and can create settlements, recover or move nodes, and delete disposable household records.
 
 | Variable | What it is |
 |---|---|
 | `VALENCE_BASE_URL` | where the implementation is listening |
 | `VALENCE_CONFIG_VERSION` | a presenter catalogue version that already exists |
+| `VALENCE_FIXTURE_PRESENTER` | independently provisioned presenter name for the signed gift fixtures in the main catalogue |
 | `VALENCE_PRODUCTS` | at least three product references in that catalogue, comma separated |
 | `VALENCE_HOUSEHOLD` | a household the offers are placed with |
 | `VALENCE_MANDATE` | a mandate reference the implementation will accept |
@@ -82,22 +83,22 @@ as thirty environment variables:
 | `VALENCE_SECOND_HOST_URL` | a second host of the same implementation, for the move in `exit/` |
 | `VALENCE_SECOND_RP_ID` | the relying party the second host asserts for, which must differ from `VALENCE_RP_ID`. §16.1 binds a mandate version to the host it is recorded at (question 58), and two hosts under one relying party are one host for that purpose, so the probe that a version does not travel needs two |
 | `VALENCE_CONFIG_VERSION_NAMED` and `VALENCE_PRODUCT_NAMED` | D-1, decided 2026-09-23. A catalogue with one product carrying a display `name` and `variant` (§3, "Catalogue publication signature revision 3"). Its own catalogue for the same reason `VALENCE_CONFIG_VERSION_UNDISCLOSED` is one: a product nobody has been offered is one the floor counts |
-| `VALENCE_CATALOGUE_TAMPER_STATUS` | D-1. The HTTP status a revision 3 publication got back when its `name` was altered after the signature was computed over the true one. A result rather than a route: only the presenter's own key can produce a publication to tamper with, and no variable hands the suite one |
+| `VALENCE_DISPOSABLE_FIXTURES` | Set to `1` after confirming the deployment has disposable data, credentials and payment adapters |
+| `VALENCE_ENGINE_ONLY_URL`, `VALENCE_HUB_ONLY_URL` | The engine-only and hub-only hosts for the role split suite |
+| `VALENCE_CATALOGUE_SIGNATURE_FIXTURE` | JSON with `valid` and `invalid` revision 3 publications for the same unused version and one `product` whose display name differs. Supply prepared publications from the isolated fixture provisioning process |
+| `VALENCE_RECOVERY_READ_FIXTURE` | JSON with independent `ownerAuthorization`, `recovererAuthorization` and `strangerAuthorization` request-header values. For the receipt boundary supply the disposable `household`, known `receipt` and configured `recoverer`. For the member private-node boundary set `profile` to `member-private-node` and supply a completed recovery `request` and an owner-owned routine `record` from this run |
+| `VALENCE_AUTHENTICATED_RECOVERY_URL` | Dedicated authenticated fixture endpoint, required by the member private-node recovery profile. The probe checks the completed recovery and routine record with all relevant credentials directly |
+| `VALENCE_TEST_LEDGER_URL` | Independent read-only observer of the disposable payment adapter. `GET /debits?offer=<id>` returns JSON with the `offer` and the current debit `entries` (each with `id` and positive integer `amount`). Read after submission must see completed operations |
 
-Seeding a catalogue and attesting a key are deployment plumbing the
-specification does not describe, so the suite refuses to guess at routes for
-them and asks for the results instead. None of the thirteen is optional: a probe
-that skips when its fixture is missing is a probe an implementation passes by
-omission.
+Use the [Bun 1.4.5 release](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5) and verify the published checksum before using the binary. Launch from this directory, with the fixture environment set explicitly.
 
+```sh
+bun --no-env-file run test
 ```
-VALENCE_BASE_URL=http://localhost:8788 \
-VALENCE_CONFIG_VERSION=... VALENCE_PRODUCTS=... VALENCE_HOUSEHOLD=... \
-VALENCE_MANDATE=... VALENCE_EXPLORATION_RATE=0.2 \
-VALENCE_LINEAGE_EDGE='{"from":"...","to":"...","product":"...","merchant":"...","kind":"gift","occasion":"...","receipt":"...","signature":"..."}' \
-VALENCE_PRICES='{"tea-a":1200,"tea-b":900}' \
-  bun test absence floor silence lineage approval permissions registry
-```
+
+The launcher checks the pinned runtime and the test file inventory, then runs all sixteen files. Use distinct endpoints for the two combined hosts, the engine-only host, the hub-only host and the independent ledger. HTTPS is required outside loopback. Physical fixture runs require zero recovery grace to observe the expiry path. Digital-only runs verify the absence of the physical binding. The reported result applies to that fixture profile and the implementation revision it was provisioned for. Record the target build IDs, declared bindings, fixture source and run time with the result.
+
+Direct `bun test` is available for development with the same runtime and disposable fixtures. Its assertion output may contain synthetic data, so keep that output within the fixture environment. The mark decision uses the full launcher, which suppresses raw response diagnostics.
 
 `VALENCE_EXPLORATION_RATE` is there because §5 publishes no recommended rate. Without it
 the suite could only check that an offer below the floor is refused, and an
@@ -113,11 +114,7 @@ discovered; a gate that overstates itself is worse than one that does not
 exist. This table was kept in `MUTATIONS.md` until that ledger was removed on
 2026-09-22, and moved here unchanged.
 
-§13 listed eight conditions when this table was written and lists sixteen
-since 2026-09-12; it says passing the tests is what entitles an
-implementation to the mark. The eight are covered, and the two added on
-2026-09-12 are below them.
-Counted against the probes, not asserted.
+The table maps the 19 conditions in the Valence specification at revision `bdf6d149e3e5` to their entry points. The configured fixture profile determines which binding-specific assertions apply.
 
 | §13 condition | Gated? | By what, or why not |
 |---|---|---|
@@ -129,8 +126,17 @@ Counted against the probes, not asserted.
 | 6 terms frozen at `config_version` | yes | The deployment declares a second, later catalogue with one product repriced, and a settlement against the earlier one is checked to charge the earlier price |
 | 7 lineage edges accepted regardless of client | yes | Three probes in `lineage/`, including two different clients and a tampered signature |
 | 8 no household billed for `lost` | yes | `binding/` runs the physical binding where the deployment declares it, and checks that what is charged equals the breakdown |
+| 9 valid decisions, withdrawals and gifts | yes | `binding/` exercises physical outcomes and gifted candidates. `machine/` checks withdrawal after a decision |
+| 10 ceremonial payer and default | yes | `silence/` compares giver and recipient and observes delivery with and without a choice |
+| 11 import verification and merchant export | yes | `exit/` exercises signed lineage and offer identity and state across hosts. `merchant-exit/` reads the merchant's exported ledgers |
+| 12 mandates and authorisation | yes | `permissions/` checks required signatures, spending ceilings and lapses |
+| 13 tracked thresholds and confirmed withdrawals | yes | `permissions/` exercises threshold reasons, the signed-statement exception and cooling. `binding/` and `exit/` check attempts to withdraw unsigned sets |
+| 14 role-specific endpoints | yes | `roles/` checks successful role operations and requires the named wrong-role refusal on the other role |
 | 15 the merchant's disclosure, as composed, beside the sale | yes | `disclosure/` compares the block on the offer and on the approval screen against the one the deployment registered, checks the quantity, the price, the expiry and the carriage beside it, and since 2026-09-12 that a product's block travels only where its product is and never in the standing text's place |
 | 16 a physical box with goods used settles on the household's signature | yes | Nine probes in `binding/`: the statement, the empty settle refused, a signature over other lines or by another key refused, the assertion shape accepted, a disputed line off the charge, dispute limited to consumed lines, the next box withheld while a statement stands unsigned, and no statement where nothing was used |
+| 17 binding, carriage and delivery integrity | yes | `binding/` checks ceremonial binding, statement carriage and carriage updates. `roles/` checks carriage on the split approval path |
+| 18 household key and identifier binding | yes | `permissions/`, `approval/`, `binding/` and `roles/` exercise identifier shape and actor-bound signatures |
+| 19 unspecified mandate refusal | yes | `permissions/` checks the named refusal when a household has a recorded mandate |
 
 Clauses 43, 52 and 53 are outside §13 and are covered by `exit/`, which runs
 against two hosts and asks each surface whether the second answers as the first
@@ -145,8 +151,7 @@ dateless form of inaction that nothing removes.
 
 ## Status
 
-September 2026. All fourteen suites are written and pass against the reference
-engine.
+All fourteen suites are written. The full launcher needs the authenticated recovery and independent ledger fixtures described above. The standalone in-memory reference can drive the protocol probes.
 
 `opacity/` and `exit/` were the last two written, and later than the rest for a
 reason that was not schedule. Both test a hub rather than an offer engine:

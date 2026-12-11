@@ -1,4 +1,6 @@
 import { createPrivateKey, createPublicKey, generateKeyPairSync, sign, createHash, type KeyObject } from "node:crypto";
+import { probeTarget, sendProbe, type Probe } from "./transport";
+export type { Probe } from "./transport";
 /**
  * The probes talk to an implementation over HTTP and nothing else. They know
  * no route that is not in the Valence specification, and they import nothing
@@ -21,8 +23,17 @@ function required(name: string): string {
   return value;
 }
 
-export const BASE = required("VALENCE_BASE_URL").replace(/\/+$/, "");
+export function fixtureJson(name: string): unknown {
+  try {
+    return JSON.parse(required(name));
+  } catch {
+    throw new Error(`${name} must carry a JSON fixture`);
+  }
+}
+
+export const BASE = probeTarget("VALENCE_BASE_URL");
 export const CONFIG_VERSION = required("VALENCE_CONFIG_VERSION");
+const FIXTURE_PRESENTER = required("VALENCE_FIXTURE_PRESENTER");
 /** §5. A narrower catalogue under the same presenter, for the trimming probe. */
 export const CONFIG_VERSION_NARROW = required("VALENCE_CONFIG_VERSION_NARROW");
 /**
@@ -72,16 +83,6 @@ export const PRODUCT_NAMED = required("VALENCE_PRODUCT_NAMED");
  */
 export const DISPLAY_NAME = "Sencha";
 export const DISPLAY_VARIANT = "500g bag";
-/**
- * D-1. The HTTP status a revision 3 publication got back when its `name` was
- * altered after the signature was computed over the true one. Deployment
- * plumbing the suite cannot reproduce itself: only the presenter's own key
- * can produce a publication to tamper with, and no variable here hands the
- * suite one, the same reason `CONFIG_VERSION_UNDISCLOSED` is a result rather
- * than a route.
- */
-export const CATALOGUE_TAMPER_STATUS = Number(required("VALENCE_CATALOGUE_TAMPER_STATUS"));
-
 /**
  * §10a. The block the merchant of `VALENCE_PRODUCTS` composed, as it was
  * registered. The probes compare what an offer carries against this, because
@@ -191,13 +192,17 @@ export function nameOf(publicKeyPem: string): string {
 
 const HOUSEHOLD_KEYS = new Map<string, { key: KeyObject; pem: string }>();
 /** Which households have had their key registered, per host. */
-const REGISTERED = new Map<string, Set<string>>();
+const REGISTERED = new Map<string, Map<string, Promise<void>>>();
 /** Which household each offer belongs to, so that a signature uses its key. */
-const OFFER_HOUSEHOLD = new Map<string, string>();
+const OFFER_HOUSEHOLD = new Map<string, Map<string, string>>();
+const STATEMENT_TERMS = new Map<string, { carriage: number; costs: Map<string, number> }>();
 
 /** The private half for a household, the fixture's own for the seeded one. */
 export function keyForHousehold(household: string): KeyObject {
-  return HOUSEHOLD_KEYS.get(household)?.key ?? MANDATE_KEY;
+  if (household === HOUSEHOLD) return MANDATE_KEY;
+  const held = HOUSEHOLD_KEYS.get(household);
+  if (!held) throw new Error("The household has no dedicated fixture key");
+  return held.key;
 }
 
 /**
@@ -208,20 +213,24 @@ export function keyForHousehold(household: string): KeyObject {
 export async function ensureRegistered(base: string, household: string): Promise<void> {
   const held = HOUSEHOLD_KEYS.get(household);
   if (!held) return;
-  let seen = REGISTERED.get(base);
-  if (!seen) REGISTERED.set(base, (seen = new Set()));
-  if (seen.has(household)) return;
-  seen.add(household);
-  const registered = await fetch(`${base}/_identities`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ key: household, public_key: held.pem, attested: false }),
-  });
-  // A registration that failed silently would come back as an `unsigned`
-  // refusal several probes later, on a signature that was correct. It is said
-  // here instead.
-  if (registered.status !== 201) {
-    throw new Error(`the suite could not register a key for ${household}: ${registered.status} ${await registered.text()}`);
+  let registered = REGISTERED.get(base);
+  if (!registered) REGISTERED.set(base, (registered = new Map()));
+  const existing = registered.get(household);
+  if (existing) return existing;
+  const pending = (async () => {
+    const result = await sendProbe(base, "POST", "/_identities", {
+      key: household, public_key: held.pem, attested: false,
+    });
+    if (result.status !== 201) {
+      throw new Error(`Fixture identity registration returned status ${result.status}`);
+    }
+  })();
+  registered.set(household, pending);
+  try {
+    await pending;
+  } catch (error) {
+    registered.delete(household);
+    throw error;
   }
 }
 export const MANDATE = required("VALENCE_MANDATE");
@@ -339,15 +348,7 @@ export async function ownMandate(
   };
 }> {
   const household = freshHousehold();
-  const registered = await call("POST", "/_identities", {
-    key: household,
-    public_key: HOUSEHOLD_KEYS.get(household)!.pem,
-    attested: false,
-  });
-  if (registered.status !== 201) {
-    throw new Error(`the probe could not register a key for ${household}: ${registered.status}`);
-  }
-  REGISTERED.get(BASE)?.add(household) ?? REGISTERED.set(BASE, new Set([household]));
+  await ensureRegistered(BASE, household);
   // §13.2, question 55. A decided set is verified with the key of the
   // household its mandate names, and a mandate names no key of its own, so
   // there is one registration here where there were two.
@@ -368,7 +369,7 @@ export async function ownMandate(
     signatures: signMandate(mandate, true),
   });
   if (recorded.status !== 201) {
-    throw new Error(`the probe could not record ${mandate.id}: ${recorded.status} ${recorded.text}`);
+    throw new Error(`the probe could not record ${mandate.id}: ${recorded.status}`);
   }
   return { household, mandate };
 }
@@ -463,24 +464,31 @@ export function signWithdrawal(offerId: string, decidedAt: number): string {
   return sign(null, canonicalWithdrawal(offerId, decidedAt), keyForOffer(offerId)).toString("base64");
 }
 
-export function signDecisions(offerId: string, decisions: DecisionSpec[]): string {
+export function signDecisions(offerId: string, decisions: DecisionSpec[], base = BASE): string {
   // §13.2, question 55. The key is the offer's household's, which this file
   // remembers from the reply that created the offer.
-  return sign(null, canonicalDecisions(offerId, decisions), keyForOffer(offerId)).toString("base64");
+  return sign(null, canonicalDecisions(offerId, decisions), keyForOffer(offerId, base)).toString("base64");
 }
 
 /**
  * §13.2, question 55. Tell this file which household an offer belongs to, for
  * a probe that created it through a sender of its own rather than `call`.
  */
-export function rememberOffer(offerId: string, household: string): void {
-  OFFER_HOUSEHOLD.set(offerId, household);
+export function rememberOffer(offerId: string, household: string, base = BASE): void {
+  if (!offerId || /[\r\n]/.test(offerId)) throw new Error("Offer has no usable fixture identifier");
+  let households = OFFER_HOUSEHOLD.get(base);
+  if (!households) OFFER_HOUSEHOLD.set(base, (households = new Map()));
+  if (households.has(offerId) && households.get(offerId) !== household) {
+    throw new Error("Offer identifier was reused for a different fixture household");
+  }
+  households.set(offerId, household);
 }
 
 /** The key a decided set of this offer is signed with. */
-export function keyForOffer(offerId: string): KeyObject {
-  const household = OFFER_HOUSEHOLD.get(offerId);
-  return household === undefined ? MANDATE_KEY : keyForHousehold(household);
+export function keyForOffer(offerId: string, base = BASE): KeyObject {
+  const household = OFFER_HOUSEHOLD.get(base)?.get(offerId);
+  if (!household) throw new Error("Offer has no signing household on the requested endpoint");
+  return keyForHousehold(household);
 }
 
 /**
@@ -636,21 +644,28 @@ export async function settleSigned(
 ): Promise<Probe> {
   const statement = await call("GET", `/offers/${offerId}/statement`);
   if (statement.status !== 200) {
-    throw new Error(`setup failed: GET /offers/${offerId}/statement returned ${statement.status} ${statement.text}`);
+    throw new Error(`setup failed: GET /offers/${offerId}/statement returned ${statement.status}`);
   }
-  const lines = ((statement.body as { lines: StatementLineSpec[] }).lines ?? []).map((l) => ({
-    candidate: l.candidate,
-    valence: l.valence,
-    amount: l.amount,
-    // A household disputes the collection's lines: consumed, and since
-    // question 46 a line the collection recorded missing, which reads `lost`.
-    disputed: (l.valence === "consumed" || l.valence === "lost") && disputed.includes(l.candidate),
+  const expected = STATEMENT_TERMS.get(offerId);
+  const { lines: returned, carriage } = statement.body as { lines: StatementLineSpec[]; carriage: number | null };
+  if (
+    !expected || !Array.isArray(returned) || returned.length === 0 ||
+    new Set(returned.map((line) => line.candidate)).size !== returned.length ||
+    (carriage ?? 0) !== expected.carriage ||
+    !returned.every(({ candidate, valence, amount }) => {
+      const cost = expected.costs.get(candidate);
+      return cost !== undefined && ["consumed", "kept", "lost", "returned"].includes(valence) &&
+        Number.isSafeInteger(amount) && amount >= 0 &&
+        (valence === "consumed" || valence === "kept" ? amount === cost : amount === 0);
+    })
+  ) {
+    throw new Error("Statement exceeds or does not match the fixture's approved terms");
+  }
+  const lines = returned.map(({ candidate, valence, amount }) => ({
+    candidate, valence, amount,
+    disputed: (valence === "consumed" || valence === "lost") && disputed.includes(candidate),
   }));
-  // §6.5, question 40. The statement carries the carriage the screen shows, so
-  // the signature covers the figure the household would have read. No probe
-  // that calls this needs to know the number.
-  const carriage = (statement.body as { carriage: number | null }).carriage ?? 0;
-  return call("POST", `/offers/${offerId}/settle`, { signature: signStatement(offerId, carriage, lines), disputed }, headers);
+  return call("POST", `/offers/${offerId}/settle`, { signature: signStatement(offerId, carriage ?? 0, lines), disputed }, headers);
 }
 
 /**
@@ -917,7 +932,7 @@ export function signByMerchant(bytes: Buffer, key: KeyObject = MERCHANT_KEY): st
   return sign(null, bytes, key).toString("base64");
 }
 
-export const SECOND_HOST = required("VALENCE_SECOND_HOST_URL").replace(/\/+$/, "");
+export const SECOND_HOST = probeTarget("VALENCE_SECOND_HOST_URL");
 
 /** Same call, against the receiving host. */
 export async function callSecond(
@@ -934,23 +949,13 @@ export async function callSecond(
     ? (body as Record<string, unknown>).household
     : undefined;
   if (typeof named === "string") await ensureRegistered(SECOND_HOST, named);
-  const response = await fetch(`${SECOND_HOST}${path}`, {
-    method,
-    headers: { "content-type": "application/json", ...headers },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  const text = await response.text();
-  let parsed: unknown = undefined;
-  try {
-    parsed = text === "" ? undefined : JSON.parse(text);
-  } catch {
-    parsed = undefined;
-  }
-  if (typeof named === "string" && parsed && typeof parsed === "object") {
+  const result = await sendProbe(SECOND_HOST, method, path, body, headers);
+  const parsed = result.body;
+  if (result.status === 201 && typeof named === "string" && parsed && typeof parsed === "object") {
     const id = (parsed as Record<string, unknown>).id;
-    if (typeof id === "string") OFFER_HOUSEHOLD.set(id, named);
+    if (typeof id === "string") rememberOffer(id, named, SECOND_HOST);
   }
-  return { status: response.status, body: parsed, text };
+  return result;
 }
 
 /**
@@ -968,12 +973,6 @@ export const RECOVERY_GRACE_DAYS = Number(
 if (!Number.isFinite(RECOVERY_GRACE_DAYS) || RECOVERY_GRACE_DAYS < 0) {
   throw new Error("VALENCE_RECOVERY_GRACE_DAYS must be zero or more");
 }
-
-export type Probe = {
-  status: number;
-  body: unknown;
-  text: string;
-};
 
 /**
  * §12, question 64. What a gift's giver signs, written from the specification:
@@ -1000,10 +999,10 @@ export function canonicalGift(offer: {
 const GIFTS = new Map<string, Parameters<typeof canonicalGift>[0]>();
 
 /** §12, question 64. The giver's signature over a gift this file created. */
-export function signGift(offerId: string): string {
+export function signGift(offerId: string, relyingParty = RP_ID): string {
   const offer = GIFTS.get(offerId);
-  if (!offer) throw new Error(`the suite did not create gift ${offerId}`);
-  return sign(null, canonicalGift(offer), keyForHousehold(offer.giver)).toString("base64");
+  if (!offer) throw new Error("The probe did not create this gift");
+  return sign(null, canonicalGift(offer, relyingParty), keyForHousehold(offer.giver)).toString("base64");
 }
 
 export async function call(
@@ -1025,17 +1024,12 @@ export async function call(
   // presentation is above; the probe that is about it sends its own.
   const taking = method === "DELETE" ? /^\/offers\/([^/]+)\/decisions$/.exec(path) : null;
   if (taking && (body === undefined || (typeof body === "object" && body !== null && Object.keys(body).length === 0))) {
-    // The moment is on the offer. Where it cannot be read, the signature is
-    // made over 0 and refused, which is right: every refusal decided before
-    // the signature (`409 bad_state`, `409 not_withdrawable`) is still the
-    // answer, because the route decides those first.
-    let decidedAt = 0;
-    try {
-      const shown = await fetch(`${BASE}/offers/${taking[1]!}`);
-      const parsedOffer = shown.ok ? (await shown.json()) as { decided_at?: unknown } : undefined;
-      if (typeof parsedOffer?.decided_at === "number") decidedAt = parsedOffer.decided_at;
-    } catch { /* an offer this host does not hold */ }
-    body = { signature: signWithdrawal(taking[1]!, decidedAt) };
+    // Only a readable offer from this fixture may choose the withdrawal moment.
+    const shown = await sendProbe(BASE, "GET", `/offers/${taking[1]!}`);
+    if (shown.status !== 200) throw new Error("Could not read the offer before signing a withdrawal");
+    const offer = shown.body as { id?: string; decided_at?: number } | undefined;
+    if (offer?.id !== taking[1]) throw new Error("Withdrawal response does not identify the fixture offer");
+    body = { signature: signWithdrawal(taking[1]!, offer?.decided_at ?? 0) };
   }
   const giving = method === "POST" && path === "/offers" && body && typeof body === "object"
     ? (body as Record<string, unknown>).giver
@@ -1049,30 +1043,78 @@ export async function call(
     ? (body as Record<string, unknown>).household
     : undefined;
   if (typeof named === "string") await ensureRegistered(BASE, named);
-  const response = await fetch(`${BASE}${path}`, {
-    method,
-    headers: {
-      "content-type": "application/json",
-      ...headers,
-    },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  const text = await response.text();
-  let parsed: unknown = undefined;
-  try {
-    parsed = text === "" ? undefined : JSON.parse(text);
-  } catch {
-    parsed = undefined;
-  }
-  if (typeof named === "string" && parsed && typeof parsed === "object") {
+  const result = await sendProbe(BASE, method, path, body, headers);
+  const parsed = result.body;
+  if (result.status === 201 && typeof named === "string" && parsed && typeof parsed === "object") {
     const id = (parsed as Record<string, unknown>).id;
-    if (typeof id === "string") OFFER_HOUSEHOLD.set(id, named);
+    if (typeof id === "string") rememberOffer(id, named);
   }
-  if (typeof giving === "string" && response.status === 201 && parsed && typeof parsed === "object") {
+  if (result.status === 201 && method === "POST" && path === "/offers" && parsed && typeof parsed === "object") {
+    const requested = body as {
+      binding?: string;
+      config_version?: string;
+      candidates: { product: string; quantity: number; given_by?: string }[];
+    };
+    const created = parsed as { id: string; candidates: { id: string; product: string; quantity: number }[] };
+    if (requested.binding === "physical" && Array.isArray(created.candidates)) {
+      const prices = requested.config_version === CONFIG_VERSION_LATER ? PRICES_LATER : PRICES;
+      const available = [...requested.candidates];
+      const costs = new Map<string, number>();
+      for (const candidate of created.candidates) {
+        const match = available.findIndex(
+          (entry) => entry.product === candidate.product && entry.quantity === candidate.quantity,
+        );
+        if (match < 0 || typeof candidate.id !== "string" || !candidate.id || /[:\r\n]/.test(candidate.id) || costs.has(candidate.id)) {
+          throw new Error("Physical offer lines do not match the fixture request");
+        }
+        const [entry] = available.splice(match, 1);
+        const cost = entry!.given_by ? 0 : prices[candidate.product]! * candidate.quantity;
+        if (Number.isSafeInteger(cost) && cost >= 0) costs.set(candidate.id, cost);
+      }
+      STATEMENT_TERMS.set(created.id, { costs, carriage: 0 });
+    }
+  }
+
+  const delivery = method === "POST" ? /^\/offers\/([^/]+)\/delivery$/.exec(path) : null;
+  if (result.status === 201 && delivery) {
+    const terms = STATEMENT_TERMS.get(delivery[1]!);
+    const carriage = (body as { carriage?: unknown } | undefined)?.carriage;
+    if (terms && typeof carriage === "number" && Number.isSafeInteger(carriage) && carriage >= 0) {
+      terms.carriage = carriage;
+    }
+  }
+  if (typeof giving === "string" && result.status === 201 && parsed && typeof parsed === "object") {
     const created = parsed as Parameters<typeof canonicalGift>[0];
-    if (typeof created.id === "string") GIFTS.set(created.id, created);
+    const requested = body as {
+      expires_at: number;
+      price_band: { min: number; max: number };
+      candidates: { product: string; quantity: number; given_by?: string | null }[];
+    };
+    const remaining = [...requested.candidates];
+    const checked = Array.isArray(created.candidates) && created.candidates.length > 0 &&
+      created.candidates.every((candidate: typeof created.candidates[number] & { product?: string }) => {
+        const index = remaining.findIndex((expected) =>
+          candidate.product === expected.product && candidate.quantity === expected.quantity &&
+          Number.isSafeInteger(candidate.unit_price) && candidate.unit_price >= 0 &&
+          (candidate.given_by || candidate.unit_price === PRICES[expected.product]) &&
+          (candidate.given_by ?? null) === (expected.given_by ?? null),
+        );
+        if (index < 0) return false;
+        remaining.splice(index, 1);
+        return true;
+      });
+    if (
+      typeof created.id !== "string" || created.presenter !== FIXTURE_PRESENTER ||
+      created.giver !== giving || created.household !== named ||
+      created.expires_at !== requested.expires_at ||
+      created.price_band?.min !== requested.price_band?.min ||
+      created.price_band?.max !== requested.price_band?.max || !checked
+    ) {
+      throw new Error("Gift response does not match the fixture's requested terms");
+    }
+    GIFTS.set(created.id, created);
   }
-  return { status: response.status, body: parsed, text };
+  return result;
 }
 
 /**
@@ -1101,20 +1143,22 @@ export const meansAnyOf = (names: readonly string[]) => {
 
 export function findKey(value: unknown, predicate: (key: string) => boolean): string[] {
   const hits: string[] = [];
-  const walk = (node: unknown, trail: string) => {
+  let visited = 0;
+  const walk = (node: unknown, trail: string, depth: number) => {
+    if (depth > 64 || ++visited > 100_000) throw new Error("Probe response exceeds the inspection limit");
     if (Array.isArray(node)) {
-      node.forEach((item, i) => walk(item, `${trail}[${i}]`));
+      node.forEach((item, i) => walk(item, `${trail}[${i}]`, depth + 1));
       return;
     }
     if (node && typeof node === "object") {
       for (const [key, child] of Object.entries(node)) {
         const here = trail === "" ? key : `${trail}.${key}`;
         if (predicate(key)) hits.push(here);
-        walk(child, here);
+        walk(child, here, depth + 1);
       }
     }
   };
-  walk(value, "");
+  walk(value, "", 0);
   return hits;
 }
 
@@ -1211,7 +1255,7 @@ export async function createMixedOffer(
   const created = await call("POST", "/offers", mixedOffer(overrides));
   if (created.status !== 201) {
     throw new Error(
-      `setup failed: POST /offers returned ${created.status} ${created.text}`
+      `setup failed: POST /offers returned ${created.status}`
     );
   }
   return created.body as {
@@ -1242,7 +1286,7 @@ export async function createConformingOffer(
   const created = await call("POST", "/offers", conformingOffer(overrides));
   if (created.status !== 201) {
     throw new Error(
-      `setup failed: POST /offers returned ${created.status} ${created.text}`
+      `setup failed: POST /offers returned ${created.status}`
     );
   }
   return created.body as { id: string; candidates: { id: string }[] };

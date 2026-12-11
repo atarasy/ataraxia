@@ -1,3 +1,4 @@
+import { sendProbe } from "../lib/transport";
 import { beforeEach, describe, expect, test } from "bun:test";
 import { generateKeyPairSync } from "node:crypto";
 import {
@@ -828,8 +829,8 @@ describe("mandates: the thresholds a person sets are enforced (§16.3, §16.4, �
     // Nothing at all, which is what the route took until this rule. It goes
     // past `call`, because `call` signs a withdrawal that carries no body so
     // that every probe about something else keeps working.
-    const bare = await fetch(`${BASE}/offers/${offer.id}/decisions`, { method: "DELETE" });
-    expect([bare.status, await bare.text()]).toEqual([400, expect.any(String)]);
+    const bare = await sendProbe(BASE, "DELETE", `/offers/${offer.id}/decisions`);
+    expect([bare.status, bare.text]).toEqual([400, expect.any(String)]);
 
     // A signature over another moment is another set's, and does not cover
     // this one: a signature seen on the way is spent when the set is decided

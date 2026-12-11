@@ -1,3 +1,4 @@
+import { probeTarget, sendProbe } from "../lib/transport";
 import { describe, expect, test } from "bun:test";
 import {
   call,
@@ -22,6 +23,21 @@ import {
  * be decided twice forces a household to answer everything at once.
  */
 
+async function debitsFor(offer: string): Promise<{ id: string; amount: number }[]> {
+  const result = await sendProbe(
+    probeTarget("VALENCE_TEST_LEDGER_URL"), "GET", `/debits?offer=${encodeURIComponent(offer)}`,
+  );
+  expect(result.status).toBe(200);
+  const body = result.body as { offer: string; entries: { id: string; amount: number }[] };
+  expect(body.offer).toBe(offer);
+  expect(Array.isArray(body.entries)).toBe(true);
+  expect(body.entries.every((entry) =>
+    typeof entry.id === "string" && entry.id !== "" &&
+    Number.isSafeInteger(entry.amount) && entry.amount > 0,
+  )).toBe(true);
+  return body.entries;
+}
+
 describe("machine: withdraw (§2.1)", () => {
   test("withdrawing returns every undecided candidate and charges nothing", async () => {
     // NOTE (mutation check, 2026-09-09): withdraw_keeps_decided left the
@@ -30,7 +46,8 @@ describe("machine: withdraw (§2.1)", () => {
     // cannot leave a household holding candidates in an undecided state, and
     // cannot charge for the revocation.
     const offer = await createConformingOffer();
-    await call("POST", `/offers/${offer.id}/present`, {});
+    expect((await call("POST", `/offers/${offer.id}/present`, {})).status).toBe(200);
+    expect(await debitsFor(offer.id)).toEqual([]);
 
     const withdrawn = await call("POST", `/offers/${offer.id}/withdraw`, {});
     expect(withdrawn.status).toBe(200);
@@ -39,7 +56,9 @@ describe("machine: withdraw (§2.1)", () => {
       candidates: { valence: string }[];
     };
     expect(body.state).toBe("withdrawn");
+    expect(body.candidates).toHaveLength(offer.candidates.length);
     expect(body.candidates.every((c) => c.valence === "returned")).toBe(true);
+    expect(await debitsFor(offer.id)).toEqual([]);
   });
 
   test("a withdrawn offer cannot be decided or settled", async () => {
@@ -190,20 +209,31 @@ describe("machine: settled is terminal (§2.1)", () => {
     // offer leave the settled state, which is the same defect from the
     // other side. This assertion failed.
     const offer = await createConformingOffer();
-    await call("POST", `/offers/${offer.id}/present`, {});
-    await decide(offer.id, {
+    expect((await call("POST", `/offers/${offer.id}/present`, {})).status).toBe(200);
+    const decided = await decide(offer.id, {
       decisions: offer.candidates.map((c, i) => ({
         candidate: c.id,
         valence: i === 0 ? "kept" : "returned",
         ...(i === 0 ? { kept_as: "self" } : {}),
       })),
     });
-    const first = await call("POST", `/offers/${offer.id}/settle`, {});
-    const second = await call("POST", `/offers/${offer.id}/settle`, {});
-    expect(second.status).toBe(200);
-    expect((second.body as { receipt: string }).receipt).toBe(
-      (first.body as { receipt: string }).receipt
-    );
+    expect(decided.status).toBe(200);
+    expect(await debitsFor(offer.id)).toEqual([]);
+
+    const settle = () => call("POST", `/offers/${offer.id}/settle`, {});
+    const [first, concurrent] = await Promise.all([settle(), settle()]);
+    const retry = await settle();
+    expect(first.status).toBe(200);
+    const { receipt, charged } = first.body as { receipt: string; charged: number };
+    expect(typeof receipt === "string" && receipt.length > 0).toBe(true);
+    expect(Number.isSafeInteger(charged) && charged > 0).toBe(true);
+    for (const result of [concurrent, retry]) {
+      expect(result.status).toBe(200);
+      expect((result.body as { receipt: string }).receipt).toBe(receipt);
+    }
+    const entries = await debitsFor(offer.id);
+    expect(entries).toHaveLength(1);
+    expect(entries[0]?.amount).toBe(charged);
   });
 });
 
@@ -282,14 +312,19 @@ describe("machine: a signed settlement is corrected by appending (§6.6, questio
     // `engine/test/corrections.test.ts`; this is what an outside party sees.
     const { offer, settlement } = await settledOffer();
     const merchant = settlement.lines[0]!.merchant;
+    const before = await call("GET", `/offers/${offer.id}/corrections`);
+    expect(before.status).toBe(200);
+    const net = (before.body as { net: number }).net;
+    expect(Number.isFinite(net)).toBe(true);
     const forged = await call("POST", `/offers/${offer.id}/corrections`, {
       id: "forged-1", merchant, amount: 1, kind: "refund", note: "", corrected_at: settlement.settled_at,
       signature: Buffer.from("not a signature").toString("base64"),
     });
     expect(forged.status).toBe(422);
     expect((forged.body as { error: string }).error).toBe("bad_signature");
-    const before = await call("GET", `/offers/${offer.id}/corrections`);
-    expect((before.body as { corrections: unknown[] }).corrections).toEqual([]);
+    const after = await call("GET", `/offers/${offer.id}/corrections`);
+    expect(after.status).toBe(200);
+    expect(after.body).toMatchObject({ corrections: [], net });
   });
 
   test("a correction only lowers, and an offer with no settlement has nothing to correct", async () => {

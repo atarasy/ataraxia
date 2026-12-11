@@ -1,3 +1,4 @@
+import { sendProbe } from "../lib/transport";
 import { describe, expect, test } from "bun:test";
 import { generateKeyPairSync, sign } from "node:crypto";
 import {
@@ -9,7 +10,6 @@ import {
   createConformingOffer,
   createMixedOffer,
   decide,
-  keyForHousehold,
   ownMandate,
   PRICES,
   PRICES_LATER,
@@ -233,11 +233,9 @@ describe("silence: the ceremonial default (clause 25, §2.2, §12)", () => {
     // whatever household the presenter wrote: a refutation pass measured a
     // household named as giver charged 1500 without any act of its own.
     const offer = await createConformingOffer({ purpose: "ceremonial" });
-    const unsigned = await fetch(`${BASE}/offers/${offer.id}/present`, {
-      method: "POST", headers: { "content-type": "application/json" }, body: "{}",
-    });
+    const unsigned = await sendProbe(BASE, "POST", `/offers/${offer.id}/present`, {});
     expect(unsigned.status).toBe(422);
-    expect(((await unsigned.json()) as { error: string }).error).toBe("gift_unsigned");
+    expect((unsigned.body as { error: string }).error).toBe("gift_unsigned");
 
     const stranger = generateKeyPairSync("ed25519").privateKey;
     const read = (await call("GET", `/offers/${offer.id}`)).body as Parameters<typeof canonicalGift>[0];
@@ -268,11 +266,10 @@ describe("silence: the ceremonial default (clause 25, §2.2, §12)", () => {
     // so a presenter could register its own key under one and sign as the
     // giver. Measured by the third refutation pass over question 64.
     const offer = await createConformingOffer({ purpose: "ceremonial" });
-    const read = (await call("GET", `/offers/${offer.id}`)).body as Parameters<typeof canonicalGift>[0];
     const terms = (await call("GET", `/offers/${offer.id}/gift`)).body as { host: string };
     expect(terms.host).toBe(RP_ID);
     const elsewhere = await call("POST", `/offers/${offer.id}/present`, {
-      signature: sign(null, canonicalGift(read, `other.${RP_ID}`), keyForHousehold(read.giver)).toString("base64"),
+      signature: signGift(offer.id, `other.${RP_ID}`),
     });
     expect(elsewhere.status).toBe(422);
     expect((elsewhere.body as { error: string }).error).toBe("bad_signature");
@@ -281,7 +278,7 @@ describe("silence: the ceremonial default (clause 25, §2.2, §12)", () => {
     // gives, and a first refutation pass measured it passing under the
     // mutation it was credited with.
     const here = await call("POST", `/offers/${offer.id}/present`, {
-      signature: sign(null, canonicalGift(read, RP_ID), keyForHousehold(read.giver)).toString("base64"),
+      signature: signGift(offer.id),
     });
     expect(here.status).toBe(200);
 
