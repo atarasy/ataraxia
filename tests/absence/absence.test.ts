@@ -1,3 +1,4 @@
+import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 import {
   call,
@@ -171,10 +172,14 @@ describe("absence: nothing here issues an identity (clause 2)", () => {
     // probes have fixtures. Even so, their responses carry no key material:
     // a route that attests and also returns a private key has become an
     // issuer by another name.
+    const key = generateKeyPairSync("ed25519").publicKey;
     const attested = await call("POST", "/registry/attest", {
-      merchant: "probe-merchant",
-      public_key: "not-a-real-pem",
+      merchant: `probe-merchant-${randomUUID()}`,
+      public_key: key.export({ type: "spki", format: "pem" }).toString(),
     });
+    expect(attested.status).toBeGreaterThanOrEqual(200);
+    expect(attested.status).toBeLessThan(300);
+    expect(attested.body).toEqual(expect.any(Object));
     expect(findKey(attested.body, meansAnyOf(["private_key", "secret", "seed", "mnemonic"]))).toEqual([]);
   });
 });
@@ -441,17 +446,21 @@ describe("absence: no identity and no credential reaches the merchant (clause 49
     // is the merchant learning where the household lives.
     const offer = await createConformingOffer();
     const read = await call("GET", `/offers/${offer.id}`);
+    expect(read.status).toBe(200);
+    expect((read.body as { id?: string } | undefined)?.id).toBe(offer.id);
     expect(findKey(read.body, meansAnyOf(CREDENTIAL_KEYS))).toEqual([]);
-    await call("POST", `/offers/${offer.id}/present`, {});
-    await decide(offer.id, {
+    expect((await call("POST", `/offers/${offer.id}/present`, {})).status).toBe(200);
+    const decided = await decide(offer.id, {
       decisions: offer.candidates.map((c, i) => ({
         candidate: c.id,
         valence: i === 0 ? "kept" : "returned",
         ...(i === 0 ? { kept_as: "self" } : {}),
       })),
     });
+    expect(decided.status).toBe(200);
     const settled = await call("POST", `/offers/${offer.id}/settle`, {});
     expect(settled.status).toBe(200);
+    expect(settled.body).toEqual(expect.any(Object));
     expect(findKey(settled.body, meansAnyOf(CREDENTIAL_KEYS))).toEqual([]);
   });
 });
@@ -590,35 +599,44 @@ describe("absence: the delivery code stays on the person's side (clause 49, §7.
   });
 
   test("the code and the carriage are on no merchant-facing surface", async () => {
-    // NOTE (mutation check, 2026-09-10): delivery_on_the_offer serialises the
-    // delivery onto the offer. This assertion failed, naming `code`.
     const offer = await createConformingOffer();
-    await call("POST", `/offers/${offer.id}/delivery`, {
-      carriage: 550,
-      code: "dc-probe-2",
-      status: "in_transit",
+    const code = `delivery-${randomUUID()}`;
+    const put = await call("POST", `/offers/${offer.id}/delivery`, {
+      carriage: 550, code, status: "in_transit",
     });
+    expect(put.status).toBe(201);
+    const delivery = await call("GET", `/offers/${offer.id}/delivery`);
+    expect(delivery.status).toBe(200);
+    expect(delivery.body).toMatchObject({ code, carriage: 550 });
+    expect((await call("POST", `/offers/${offer.id}/present`, {})).status).toBe(200);
+    const decided = await decide(offer.id, {
+      decisions: offer.candidates.map((candidate) => ({ candidate: candidate.id, valence: "returned" })),
+    });
+    expect(decided.status).toBe(200);
+    expect((await call("POST", `/offers/${offer.id}/settle`, {})).status).toBe(200);
     for (const path of [`/offers/${offer.id}`, `/offers/${offer.id}/settlement`]) {
       const seen = await call("GET", path);
-      const text = JSON.stringify(seen.body ?? {});
-      expect(text).not.toContain("dc-probe-2");
-      expect(text.toLowerCase()).not.toContain("carriage");
+      expect(seen.status).toBe(200);
+      expect(seen.body).toEqual(expect.any(Object));
+      expect(JSON.stringify(seen.body).includes(code)).toBe(false);
+      expect(findKey(seen.body, meansAnyOf(["carriage"]))).toEqual([]);
     }
   });
 
   test("a merchant's export carries no delivery", async () => {
-    // NOTE (mutation check, 2026-09-10): merchant_export_leaks_delivery adds
-    // the deliveries to valence-merchant/1. This assertion failed.
     const offer = await createConformingOffer();
-    await call("POST", `/offers/${offer.id}/delivery`, {
-      carriage: 550,
-      code: "dc-probe-3",
-      status: "delivered",
-    });
+    const code = `delivery-${randomUUID()}`;
+    const put = await call("POST", `/offers/${offer.id}/delivery`, { carriage: 550, code, status: "delivered" });
+    expect(put.status).toBe(201);
+    const delivery = await call("GET", `/offers/${offer.id}/delivery`);
+    expect(delivery.status).toBe(200);
+    expect(delivery.body).toMatchObject({ code, carriage: 550 });
     const who = await presenter();
     const exported = await call("GET", `/presenters/${encodeURIComponent(who)}/export`);
     expect(exported.status).toBe(200);
-    expect(JSON.stringify(exported.body)).not.toContain("dc-probe-3");
+    const node = exported.body as { offers: { id: string }[] };
+    expect(node.offers.some(({ id }) => id === offer.id)).toBe(true);
+    expect(JSON.stringify(node).includes(code)).toBe(false);
   });
 });
 

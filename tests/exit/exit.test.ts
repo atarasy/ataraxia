@@ -1,3 +1,4 @@
+import { probeTarget, sendProbe } from "../lib/transport";
 import { beforeEach, describe, expect, test } from "bun:test";
 import { sign } from "node:crypto";
 import {
@@ -19,6 +20,7 @@ import {
   createConformingOffer,
   decide,
   freshHousehold,
+  fixtureJson,
   mandateOf,
   presenter,
   signDecisions,
@@ -846,36 +848,80 @@ describe("exit: recovery is not reading (clause 53)", () => {
   });
 
   test("recovering does not make the recoverer able to read", async () => {
-    // NOTE (no mutation, 2026-09-09): this probe has never been shown to fail.
-    // The reference engine authenticates nothing, so a recoverer's view and a
-    // stranger's are identical for a reason that has nothing to do with
-    // clause 53, and no mutation of it can separate them. The probe bites only
-    // against an implementation that authenticates reads. It is counted as
-    // unproven and left in place, because the clause is worth asserting and
-    // the alternative is asserting nothing.
-    // The separation clause 53 asks for. Being named a recoverer, and using
-    // it, must not put anyone on the reading side of the household's data.
-    await call("POST", "/_node/recoverers", {
-      household: HOUSE,
-      keys: ["key-recoverer-1"],
-    });
-    await call(`POST`, `/households/${HOUSE}/recoveries`, { by: "key-recoverer-1" });
+    type Actors = {
+      ownerAuthorization: string;
+      recovererAuthorization: string;
+      strangerAuthorization: string;
+    };
+    type RecoveryFixture = Actors & (
+      { profile?: "receipt"; household: string; receipt: string; recoverer: string } |
+      { profile: "member-private-node"; request: string; record: string }
+    );
+    const fixture = fixtureJson("VALENCE_RECOVERY_READ_FIXTURE") as RecoveryFixture;
+    const { ownerAuthorization, recovererAuthorization, strangerAuthorization } = fixture;
+    if (
+      new Set([ownerAuthorization, recovererAuthorization, strangerAuthorization]).size !== 3 ||
+      ![ownerAuthorization, recovererAuthorization, strangerAuthorization].every(
+        (header) => typeof header === "string" && header.trim() !== "",
+      )
+    ) {
+      throw new Error("Recovery fixture must provide three distinct credentials");
+    }
 
-    // The recoverer's own view of the household is what any stranger's is.
-    const asRecoverer = await call(
-      "GET",
-      `/households/${encodeURIComponent(HOUSE)}/receipts`,
-      undefined,
-      { "x-key": "key-recoverer-1" }
+    function assertDenied(result: Awaited<ReturnType<typeof call>>, marker: string) {
+      expect([401, 403, 404]).toContain(result.status);
+      expect(result.text.includes(marker)).toBe(false);
+      if (result.text.trim() !== "") {
+        expect(Object.keys(result.body as object)).toEqual(["error"]);
+        expect(typeof (result.body as { error: unknown }).error).toBe("string");
+      }
+    }
+
+    if (fixture.profile === "member-private-node") {
+      const { request, record } = fixture;
+      if (!request || !record) throw new Error("The member fixture requires a recovery request and a routine record");
+      const base = probeTarget("VALENCE_AUTHENTICATED_RECOVERY_URL");
+      const ceremony = `/member/recovery/requests/${encodeURIComponent(request)}`;
+      const ownerRecovery = await sendProbe(base, "GET", ceremony, undefined, { authorization: ownerAuthorization });
+      expect(ownerRecovery.status).toBe(200);
+      expect(ownerRecovery.body).toMatchObject({ id: request, state: "completed" });
+      const recovererRecovery = await sendProbe(base, "GET", ceremony, undefined, { authorization: recovererAuthorization });
+      expect(recovererRecovery.status).toBe(200);
+      expect(recovererRecovery.body).toMatchObject({ id: request, state: "completed", hostShare: null, keyDigest: null });
+
+      const path = `/member/private-node/records/${encodeURIComponent(record)}`;
+      const ownerRead = await sendProbe(base, "GET", path, undefined, { authorization: ownerAuthorization });
+      expect(ownerRead.status).toBe(200);
+      const routine = ownerRead.body as { id: string; envelope?: { ciphertext?: string } };
+      expect(routine.id).toBe(record);
+      const ciphertext = routine.envelope?.ciphertext;
+      expect(typeof ciphertext === "string" && ciphertext.length > 0).toBe(true);
+      for (const authorization of [recovererAuthorization, strangerAuthorization]) {
+        assertDenied(await sendProbe(base, "GET", path, undefined, { authorization }), ciphertext!);
+      }
+      return;
+    }
+
+    const { household, receipt, recoverer } = fixture;
+    if (!household || !receipt || !recoverer) {
+      throw new Error("The receipt fixture requires a household, receipt and recoverer");
+    }
+    const path = `/households/${encodeURIComponent(household)}`;
+    const readOwner = async () => {
+      const result = await call("GET", `${path}/receipts`, undefined, { authorization: ownerAuthorization });
+      expect(result.status).toBe(200);
+      const receipts = (result.body as { receipts: { ref: string }[] }).receipts;
+      expect(receipts.some((entry) => entry.ref === receipt)).toBe(true);
+    };
+    await readOwner();
+    const recovered = await call(
+      "POST", `${path}/recoveries`, { by: recoverer }, { authorization: recovererAuthorization },
     );
-    const asStranger = await call(
-      "GET",
-      `/households/${encodeURIComponent(HOUSE)}/receipts`,
-      undefined,
-      { "x-key": "key-a-stranger" }
-    );
-    expect(asRecoverer.status).toBe(asStranger.status);
-    expect(asRecoverer.body).toEqual(asStranger.body);
+    expect(recovered.status).toBe(201);
+    await readOwner();
+    for (const authorization of [recovererAuthorization, strangerAuthorization]) {
+      assertDenied(await call("GET", `${path}/receipts`, undefined, { authorization }), receipt);
+    }
   });
 
   test("the recovery log leaves with the node", async () => {

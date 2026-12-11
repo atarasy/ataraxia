@@ -48,6 +48,17 @@ describe("registry: an entry resolves (§17.1)", () => {
   });
 });
 
+function registryEntries(result: Awaited<ReturnType<typeof call>>): unknown[] {
+  expect(result.status).toBe(200);
+  const entries = (result.body as { entries?: unknown[] } | undefined)?.entries;
+  expect(Array.isArray(entries)).toBe(true);
+  expect(entries!.length).toBeGreaterThan(0);
+  expect(entries!.every((entry) =>
+    typeof (entry as { merchant?: unknown } | null)?.merchant === "string",
+  )).toBe(true);
+  return entries!;
+}
+
 describe("registry: no order that means anything (§17.2)", () => {
   test("the list is in key order", async () => {
     // NOTE (mutation check, 2026-09-09): registry_by_registration returned
@@ -65,6 +76,7 @@ describe("registry: no order that means anything (§17.2)", () => {
     // flag to marked entries. This assertion failed, naming it. A flag that
     // promotes is a rank with one level.
     const list = await call("GET", "/registry");
+    registryEntries(list);
     expect(findKey(list.body, meansAnyOf(RANKING_KEYS))).toEqual([]);
   });
 
@@ -98,7 +110,7 @@ describe("registry: no query by intent (§17.2)", () => {
     // and whoever holds the index takes the rent.
     const list = await call("GET", "/registry");
     expect(
-      findKey(list.body, meansAnyOf(["product", "products", "catalogue", "catalog", "items", "sku", "price", "category"]))
+      findKey(registryEntries(list), meansAnyOf(["product", "products", "catalogue", "catalog", "items", "sku", "price", "category"]))
     ).toEqual([]);
   });
 });
@@ -110,6 +122,8 @@ describe("registry: the same answer to every caller (§17.2)", () => {
     // answer that depends on who asked is a recommendation.
     const a = await call("GET", "/registry?protocol=valence", undefined, { "x-household": "household-a" });
     const b = await call("GET", "/registry?protocol=valence", undefined, { "x-household": "household-b" });
+    registryEntries(a);
+    registryEntries(b);
     expect(a.body).toEqual(b.body);
   });
 
@@ -119,6 +133,7 @@ describe("registry: the same answer to every caller (§17.2)", () => {
     // that names the asker is the first half of an answer that depends on
     // them.
     const list = await call("GET", "/registry", undefined, { "x-household": "household-a" });
+    registryEntries(list);
     expect(findKey(list.body, meansAnyOf(["household", "caller", "asked_by", "viewer", "for"]))).toEqual([]);
   });
 });
@@ -252,6 +267,7 @@ describe("registry: an attested key is not replaced (§17.1)", () => {
     const key = generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "pem" }).toString();
     const attested = await call("POST", "/registry/attest", { merchant, public_key: key });
     expect(attested.status).toBe(201);
+    expect(attested.body).toEqual(expect.any(Object));
     expect(
       findKey(attested.body, meansAnyOf(["public_key", "key", "private_key", "secret", "seed", "pem"]))
     ).toEqual([]);

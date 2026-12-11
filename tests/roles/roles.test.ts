@@ -1,3 +1,4 @@
+import { probeTarget, sendProbe } from "../lib/transport";
 import { describe, expect, test } from "bun:test";
 import { generateKeyPairSync } from "node:crypto";
 import {
@@ -23,45 +24,21 @@ import {
  * a probe cannot reach is one this specification cannot hold anyone to, which
  * is the argument the section is built on.
  */
-const ENGINE_ONLY = required("VALENCE_ENGINE_ONLY_URL");
-const HUB_ONLY = required("VALENCE_HUB_ONLY_URL");
+const ENGINE_ONLY = probeTarget("VALENCE_ENGINE_ONLY_URL");
+const HUB_ONLY = probeTarget("VALENCE_HUB_ONLY_URL");
 
-function required(name: string): string {
-  const v = process.env[name];
-  if (!v) throw new Error(`${name} is not set. The harness starts a server per role.`);
-  return v.replace(/\/+$/, "");
+async function expectWrongRole(base: string, path: string, method = "GET"): Promise<void> {
+  const result = await sendProbe(base, method, path, method === "POST" ? {} : undefined);
+  expect(result.status).toBe(404);
+  expect((result.body as { error?: string } | undefined)?.error).toBe("not_this_role");
 }
 
-/**
- * What a probe here needs is not the status but the reason. An empty server
- * answers 404 for a household it has never heard of, and a server that does
- * not present the hub answers 404 for the same path: the same status, two
- * different facts. §13.1's refusal carries `not_this_role`, so the two are
- * told apart by the name rather than by the number.
- */
-async function answers(base: string, path: string, method = "GET"): Promise<boolean> {
-  const response = await fetch(`${base}${path}`, {
-    method,
-    headers: { "content-type": "application/json" },
-    body: method === "GET" || method === "DELETE" ? undefined : "{}",
-  });
-  if (response.status !== 404) return true;
-  const body = (await response.json().catch(() => ({}))) as { error?: string };
-  return body.error !== "not_this_role";
-}
-
-/** A call that returns the body, for the end-to-end probe below. */
 async function send(base: string, method: string, path: string, body?: unknown): Promise<unknown> {
-  const response = await fetch(`${base}${path}`, {
-    method,
-    headers: { "content-type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  const text = await response.text();
-  if (!response.ok) {
-    throw new Error(`${method} ${path} -> ${response.status} ${text}`);
+  const result = await sendProbe(base, method, path, body);
+  if (result.status < 200 || result.status >= 300) {
+    throw new Error(`Role probe ${method} returned status ${result.status}`);
   }
-  return text ? JSON.parse(text) : {};
+  return result.body;
 }
 
 /** §16.3. What the hub says has settled for this household today. */
@@ -94,58 +71,50 @@ function offerBody(who: string = HOUSEHOLD) {
 }
 
 async function status(base: string, path: string, method = "GET"): Promise<number> {
-  const response = await fetch(`${base}${path}`, {
-    method,
-    headers: { "content-type": "application/json" },
-    body: method === "GET" || method === "DELETE" ? undefined : "{}",
-  });
-  return response.status;
+  const result = await sendProbe(base, method, path, method === "POST" ? {} : undefined);
+  return result.status;
 }
 
 describe("roles: an engine alone answers for the presenter's surface (§13.1)", () => {
   test("it answers for offers", async () => {
-    // 404 would mean the route is not here; anything else means it is, and the
-    // probe is about presence rather than about a particular success.
-    expect(await answers(ENGINE_ONLY, "/offers?household=probe")).toBe(true);
+    const household = freshHousehold();
+    await ensureRegistered(ENGINE_ONLY, household);
+    const offer = await sendProbe(ENGINE_ONLY, "POST", "/offers", offerBody(household));
+    expect(offer.status).toBe(201);
+    expect((offer.body as { id?: string } | undefined)?.id).toEqual(expect.any(String));
   });
 
   test("it does not answer for the household's surface", async () => {
-    expect(await answers(ENGINE_ONLY, "/households/probe/export")).toBe(false);
-    expect(await answers(ENGINE_ONLY, "/_node/mandates/probe")).toBe(false);
-    expect(await answers(ENGINE_ONLY, "/lineage/acts?household=probe")).toBe(false);
-  });
-
-  test("it answers for deciding, because authority travels in the signature", async () => {
-    // Deciding was the hub's until 2026-09-11, on the reasoning that a decided
-    // set is the person's. It is, and clause 35 makes it so by the signature,
-    // which whoever answers the route cannot forge. What answering it needs is
-    // the offer, and only the engine has one.
-    expect(await answers(ENGINE_ONLY, "/offers/probe/decisions", "POST")).toBe(true);
+    await expectWrongRole(ENGINE_ONLY, "/households/probe/export");
+    await expectWrongRole(ENGINE_ONLY, "/_node/mandates/probe");
+    await expectWrongRole(ENGINE_ONLY, "/lineage/acts?household=probe");
   });
 
   test("it does not answer for the household's delivery surface", async () => {
     // §7.5b. A carrier's code resolves to an address, so a merchant must not
     // read one. This is the action whose path is the offer's and whose role is
     // the hub's, and a hub holds deliveries without holding offers.
-    expect(await answers(ENGINE_ONLY, "/offers/probe/delivery")).toBe(false);
+    await expectWrongRole(ENGINE_ONLY, "/offers/probe/delivery");
   });
 });
 
 describe("roles: a hub alone answers for the person's surface (§13.1)", () => {
   test("it answers for the household and the mandate", async () => {
-    expect(await answers(HUB_ONLY, "/households/probe/export")).toBe(true);
-    expect(await answers(HUB_ONLY, "/_node/mandates/probe")).toBe(true);
+    const household = encodeURIComponent(HOUSEHOLD);
+    const exported = await send(HUB_ONLY, "GET", `/households/${household}/export`);
+    const mandate = await send(HUB_ONLY, "GET", `/_node/mandates?household=${household}`);
+    expect((exported as { format?: string } | undefined)?.format).toMatch(/^valence-node\//);
+    expect((mandate as { has?: boolean } | undefined)?.has).toEqual(expect.any(Boolean));
   });
 
-  test("it answers for delivery and not for deciding", async () => {
-    expect(await answers(HUB_ONLY, "/offers/probe/delivery")).toBe(true);
-    expect(await answers(HUB_ONLY, "/offers/probe/decisions", "POST")).toBe(false);
+  test("it refuses deciding on the hub", async () => {
+    await expectWrongRole(HUB_ONLY, "/offers/probe/decisions", "POST");
   });
 
   test("it does not answer for the presenter's surface", async () => {
-    expect(await answers(HUB_ONLY, "/offers", "POST")).toBe(false);
-    expect(await answers(HUB_ONLY, "/offers/probe/settle", "POST")).toBe(false);
-    expect(await answers(HUB_ONLY, "/_presenter/configs", "POST")).toBe(false);
+    await expectWrongRole(HUB_ONLY, "/offers", "POST");
+    await expectWrongRole(HUB_ONLY, "/offers/probe/settle", "POST");
+    await expectWrongRole(HUB_ONLY, "/_presenter/configs", "POST");
   });
 });
 
@@ -173,7 +142,7 @@ describe("roles: the two parties are one implementation (§13.2)", () => {
       candidates: { id: string }[];
     };
     expect(offer.id).toBeTruthy();
-    rememberOffer(offer.id, mine);
+    rememberOffer(offer.id, mine, ENGINE_ONLY);
     await send(ENGINE_ONLY, "POST", `/offers/${offer.id}/present`, {});
     const decisions = offer.candidates.map((c) => ({
       candidate: c.id,
@@ -182,7 +151,7 @@ describe("roles: the two parties are one implementation (§13.2)", () => {
     }));
     const decided = await send(ENGINE_ONLY, "POST", `/offers/${offer.id}/decisions`, {
       decisions,
-      signature: signDecisions(offer.id, decisions),
+      signature: signDecisions(offer.id, decisions, ENGINE_ONLY),
     });
     expect((decided as { state: string }).state).toBe("decided");
     const settled = (await send(ENGINE_ONLY, "POST", `/offers/${offer.id}/settle`, {})) as {
@@ -212,13 +181,11 @@ describe("roles: the two parties are one implementation (§13.2)", () => {
         ? { offer: `forged-${mine}`, household: mine, amount: 900_000, settled_at: Date.now() }
         : { id: `forged-${mine}`, household: mine, presenter: "stranger", recorded_at: Date.now(), offer: {} };
       for (const authorization of [undefined, "Bearer not-the-engine"]) {
-        const response = await fetch(`${HUB_ONLY}${path}`, {
-          method: "POST",
-          headers: { "content-type": "application/json", ...(authorization ? { authorization } : {}) },
-          body: JSON.stringify(body),
-        });
+        const response = await sendProbe(
+          HUB_ONLY, "POST", path, body, authorization ? { authorization } : {},
+        );
         expect(response.status).toBe(401);
-        expect(((await response.json()) as { error?: string }).error).toBe("unauthenticated_report");
+        expect((response.body as { error?: string } | undefined)?.error).toBe("unauthenticated_report");
       }
     }
     expect(await total(mine)).toBe(before);
@@ -236,7 +203,7 @@ describe("roles: the two parties are one implementation (§13.2)", () => {
       id: string;
       candidates: { id: string }[];
     };
-    rememberOffer(offer.id, who);
+    rememberOffer(offer.id, who, ENGINE_ONLY);
     await send(ENGINE_ONLY, "POST", `/offers/${offer.id}/present`, {});
     // Clause 8: what was declined belongs in the person's copy as much as what
     // was kept, so this set refuses everything and the export still carries it.
@@ -246,7 +213,7 @@ describe("roles: the two parties are one implementation (§13.2)", () => {
     }));
     await send(ENGINE_ONLY, "POST", `/offers/${offer.id}/decisions`, {
       decisions,
-      signature: signDecisions(offer.id, decisions),
+      signature: signDecisions(offer.id, decisions, ENGINE_ONLY),
     });
 
     const node = (await send(
@@ -283,14 +250,10 @@ describe("roles: a key belongs to neither (clause 2, §13.2)", () => {
     // could not check a catalogue.
     for (const base of [ENGINE_ONLY, HUB_ONLY]) {
       const pair = generateKeyPairSync("ed25519");
-      const response = await fetch(`${base}/_identities`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          key: `key-roles-${Math.random().toString(36).slice(2, 10)}`,
-          public_key: pair.publicKey.export({ type: "spki", format: "pem" }).toString(),
-          attested: false,
-        }),
+      const response = await sendProbe(base, "POST", "/_identities", {
+        key: `key-roles-${Math.random().toString(36).slice(2, 10)}`,
+        public_key: pair.publicKey.export({ type: "spki", format: "pem" }).toString(),
+        attested: false,
       });
       expect(response.status).toBe(201);
     }
@@ -308,29 +271,13 @@ describe("roles: the carriage crosses the split (§13.1, §7.5b, §6.5)", () => 
    * different facts. The engine asks the hub, exactly as it asks for a
    * mandate (§16.2) and for the day's total (§16.3).
    */
-  const json = async (base: string, path: string, method: string, body?: unknown) => {
-    const response = await fetch(`${base}${path}`, {
-      method,
-      headers: { "content-type": "application/json" },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-    const text = await response.text();
-    let parsed: unknown;
-    try {
-      parsed = text === "" ? undefined : JSON.parse(text);
-    } catch {
-      parsed = undefined;
-    }
-    return { status: response.status, body: parsed, text };
-  };
-
   test("the engine renders a carriage the hub holds", async () => {
     // NOTE (mutation check, 2026-09-12): engine_reads_its_own_deliveries points
     // the engine at its own empty register instead of the hub. This assertion
     // failed: the approval carried `carriage: null` while the hub held 480.
     const household = freshHousehold();
     await ensureRegistered(ENGINE_ONLY, household);
-    const created = await json(ENGINE_ONLY, "/offers", "POST", {
+    const created = await sendProbe(ENGINE_ONLY, "POST", "/offers", {
       binding: "digital",
       household,
       purpose: "replenish",
@@ -344,19 +291,14 @@ describe("roles: the carriage crosses the split (§13.1, §7.5b, §6.5)", () => 
         is_exploration: true,
       })),
     });
-    if (created.status !== 201) {
-      // The role-split pair could not be seeded on this deployment, which the
-      // suite's first probes already report. Nothing here to add.
-      expect([201, 404, 422]).toContain(created.status);
-      return;
-    }
+    expect(created.status).toBe(201);
     const offer = created.body as { id: string; candidates: { id: string }[] };
     // §13.2, question 55. This probe creates the offer through a sender of its
     // own, so the household its decided set is signed for is named here.
-    rememberOffer(offer.id, household);
+    rememberOffer(offer.id, household, ENGINE_ONLY);
 
     // The delivery goes to the hub, which is the only party that answers for it.
-    const recorded = await json(HUB_ONLY, `/offers/${offer.id}/delivery`, "POST", {
+    const recorded = await sendProbe(HUB_ONLY, "POST", `/offers/${offer.id}/delivery`, {
       carriage: 480,
       code: "dc-roles-probe",
       status: "delivered",
@@ -370,12 +312,14 @@ describe("roles: the carriage crosses the split (§13.1, §7.5b, §6.5)", () => 
         argument_against: "you have two of these already",
       };
     }
-    await json(ENGINE_ONLY, `/offers/${offer.id}/deliberation`, "POST", {
+    const deliberation = await sendProbe(ENGINE_ONLY, "POST", `/offers/${offer.id}/deliberation`, {
       per_candidate: perCandidate,
       excluded: [],
       mandate: { kind: "individual", scope: "this offer", lapses_at: null },
     });
-    const approval = await json(ENGINE_ONLY, `/offers/${offer.id}/approval`, "GET");
+    expect(deliberation.status).toBeGreaterThanOrEqual(200);
+    expect(deliberation.status).toBeLessThan(300);
+    const approval = await sendProbe(ENGINE_ONLY, "GET", `/offers/${offer.id}/approval`);
     expect(approval.status).toBe(200);
     expect((approval.body as { carriage: number | null }).carriage).toBe(480);
   });

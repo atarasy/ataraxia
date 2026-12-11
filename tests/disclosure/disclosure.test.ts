@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   call,
-  CATALOGUE_TAMPER_STATUS,
+  fixtureJson,
   CONFIG_VERSION_NAMED,
   conformingOffer,
   createConformingOffer,
@@ -432,7 +432,7 @@ describe("disclosure: a catalogue's display name and variant (D-1)", () => {
       offerBody([{ product: PRODUCT_NAMED, quantity: 1, is_exploration: true }], { config_version: CONFIG_VERSION_NAMED })
     );
     if (created.status !== 201) {
-      throw new Error(`setup failed: POST /offers returned ${created.status} ${created.text}`);
+      throw new Error(`setup failed: POST /offers returned ${created.status}`);
     }
     return created.body as { id: string; candidates: { id: string }[] };
   }
@@ -486,19 +486,35 @@ describe("disclosure: a catalogue's display name and variant (D-1)", () => {
     }
   });
 
-  test("a revision 3 publication whose name was altered after signing is refused", () => {
-    // The seed computes the signature over the true name and posts a
-    // different one under it, at seed time: registering a catalogue is
-    // deployment plumbing this suite has no presenter key to perform, so the
-    // HTTP status the attempt got back arrives as a fixture, the same way
-    // `CONFIG_VERSION_UNDISCLOSED` is a result rather than a route this file
-    // calls. Byte-for-byte, this is the same property
-    // `catalogue-display.test.ts` proves at the engine level directly
-    // ("stripping the name from a revision 3 publication changes the
-    // bytes, so a signature that verified before no longer does"); it is
-    // repeated here as an HTTP-observable fact about this deployment.
-    expect(CATALOGUE_TAMPER_STATUS).toBeGreaterThanOrEqual(400);
-    expect(CATALOGUE_TAMPER_STATUS).toBeLessThan(500);
+  test("a publication with an invalid display signature is refused", async () => {
+    type Publication = {
+      version: string;
+      signature: string;
+      products: Record<string, { name?: string }>;
+    };
+    const { valid, invalid, product } = fixtureJson("VALENCE_CATALOGUE_SIGNATURE_FIXTURE") as {
+      valid: Publication;
+      invalid: Publication;
+      product: string;
+    };
+    expect(valid.version).toBeTruthy();
+    expect(valid.signature).toBeTruthy();
+    const validProduct = valid.products[product];
+    const invalidProduct = invalid.products[product];
+    expect(typeof validProduct?.name).toBe("string");
+    expect(typeof invalidProduct?.name).toBe("string");
+    expect(validProduct?.name === invalidProduct?.name).toBe(false);
+    expect(invalid).toEqual({
+      ...valid,
+      products: { ...valid.products, [product]: { ...validProduct, name: invalidProduct?.name } },
+    });
+
+    // Using the same unused version makes a write by the rejected request
+    // visible as a conflict when the valid control is registered.
+    const refused = await call("POST", "/_presenter/configs", invalid);
+    expect([400, 422]).toContain(refused.status);
+    expect((refused.body as { error?: string } | undefined)?.error).toBe("bad_signature");
+    expect((await call("POST", "/_presenter/configs", valid)).status).toBe(201);
   });
 
   test("a POST /offers candidate carrying `name` is refused, as any unknown field is (§3.3)", async () => {

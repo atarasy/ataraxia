@@ -32,7 +32,7 @@ One further asymmetry is worth naming rather than hiding. This repository curren
 
 ## Conformance
 
-Conformance tests live in [`tests/`](tests/) and are runnable by anyone, against anyone's implementation, including ours. A build or host that passes them may use the mark. A build that fails loses it.
+Conformance tests live in [`tests/`](tests/) and are runnable by anyone, against anyone's implementation, including ours. A build or host that passes the complete run for its declared fixture profile may use the mark. The test guide gives the launcher and the evidence to retain. A build that fails loses the mark.
 
 The conformance suites are written, and `tests/README.md` says what each covers. There were five when this directory was scoped; the ones added since came from reading the clause list inward rather than outward from the probes, which is the direction that finds what nothing checks. What they check is a specific subset of the constitution: **capabilities that must be absent, and behaviours that must be refused.** Most of the constitution is not mechanically checkable, and the tests do not pretend otherwise.
 
