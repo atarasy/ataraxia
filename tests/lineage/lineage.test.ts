@@ -3,10 +3,12 @@ import {
   call,
   findKey,
   LINEAGE_EDGE,
-  LINEAGE_RECIPIENT,
+  meansAnyOf,
   offerBody,
+  readLineageReceipts,
   UNATTESTED_EDGE,
 } from "../lib/probe.js";
+import { isRecord, requireObject } from "../lib/transport.js";
 
 /**
  * Clauses 19 and 22, and specification §7.1 and §7.6.
@@ -89,14 +91,8 @@ describe("lineage: the recipient's record (§7.6, clause 19)", () => {
     const posted = await call("POST", "/lineage", LINEAGE_EDGE);
     expect(posted.status).toBe(201);
 
-    const read = await call(
-      "GET",
-      `/households/${encodeURIComponent(LINEAGE_RECIPIENT)}/receipts`
-    );
-    expect(read.status).toBe(200);
-    expect(
-      findKey(read.body, (k) => PROFILE_KEYS.includes(k.toLowerCase()))
-    ).toEqual([]);
+    const { ledger } = await readLineageReceipts();
+    expect(findKey(ledger, meansAnyOf(PROFILE_KEYS)).length).toBe(0);
   });
 
   test("a receipt is not a purchase history the presenter can offer from", async () => {
@@ -104,15 +100,13 @@ describe("lineage: the recipient's record (§7.6, clause 19)", () => {
     // the product to each receipt row. This assertion failed. A profile is
     // not the only shape a record can take; a list of what someone was given
     // is one too, and §7.6 permits neither.
-    const read = await call(
-      "GET",
-      `/households/${encodeURIComponent(LINEAGE_RECIPIENT)}/receipts`
-    );
-    expect(read.status).toBe(200);
+    const posted = await call("POST", "/lineage", LINEAGE_EDGE);
+    expect(posted.status).toBe(201);
+    const { ledger } = await readLineageReceipts();
     // §7.6 permits the fact and the time. A product reference here would make
     // the record a history, which is what clause 19 says a recipient does not
     // acquire by receiving.
-    expect(findKey(read.body, (k) => k.toLowerCase() === "product")).toEqual([]);
+    expect(findKey(ledger, meansAnyOf(["product"])).length).toBe(0);
   });
 });
 
@@ -153,12 +147,15 @@ describe("lineage: an edge says whether a root endorsed its giver (§7.1, clause
   });
 
   test("the circle says which edges rest on a root", async () => {
-    await call("POST", "/lineage", UNATTESTED_EDGE);
-    const viewer = UNATTESTED_EDGE.to as string;
-    const circle = await call("GET", `/lineage/circle?viewer=${encodeURIComponent(viewer)}`);
-    expect(circle.status).toBe(200);
-    const edges = (circle.body as { edges: { attested: boolean }[] }).edges;
-    expect(edges.length).toBeGreaterThan(0);
-    for (const e of edges) expect(typeof e.attested).toBe("boolean");
+    for (const [fixture, expected] of [[UNATTESTED_EDGE, false], [LINEAGE_EDGE, true]] as const) {
+      expect((await call("POST", "/lineage", fixture)).status).toBe(201);
+      const viewer = fixture.to as string;
+      const circle = await call("GET", `/lineage/circle?viewer=${encodeURIComponent(viewer)}`);
+      const { edges } = requireObject(circle, 200, "Lineage circle");
+      expect(Array.isArray(edges) && edges.some((edge: unknown) =>
+        isRecord(edge) && edge.from === fixture.from && edge.to === viewer &&
+        edge.merchant === fixture.merchant && edge.kind === fixture.kind &&
+        edge.product === fixture.product && edge.attested === expected)).toBe(true);
+    }
   });
 });

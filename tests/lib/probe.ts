@@ -1291,3 +1291,19 @@ export async function createConformingOffer(
   }
   return created.body as { id: string; candidates: { id: string }[] };
 }
+
+export function physicalOfferPair(minimumShown = 1) {
+  // Hold back one new product so the second offer meets the exploration floor.
+  const shown = PRODUCTS.slice(0, -1);
+  if (shown.length < minimumShown) throw new Error("Insufficient products for two offers");
+  const candidates = (products: string[]) => products.map((product, i) => ({
+    product, quantity: 1, predicted_conversion: 0.5, is_exploration: i === 0,
+  }));
+  return { initialCandidates: candidates(shown), nextCandidates: candidates([PRODUCTS[PRODUCTS.length - 1]!, ...shown]) };
+}
+
+export async function readLineageReceipts() {
+  const read = await call("GET", `/households/${encodeURIComponent(LINEAGE_RECIPIENT)}/receipts`);
+  if (read.status !== 200 || !read.body || typeof read.body !== "object") throw new Error("Missing lineage receipts");
+  return { ledger: read.body };
+}

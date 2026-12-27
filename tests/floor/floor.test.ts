@@ -13,6 +13,7 @@ import {
   PRODUCTS,
   PRODUCTS_UNROOTED,
 } from "../lib/probe.js";
+import { requireObject, segment } from "../lib/transport.js";
 
 /**
  * Clause 26 and specification §5.
@@ -30,8 +31,9 @@ const countOf = async (household: string): Promise<number> => {
     "GET",
     `/offers?household=${encodeURIComponent(household)}&presenter=${encodeURIComponent(await presenter())}`
   );
-  const body = list.body as { offers?: unknown[] };
-  return body.offers?.length ?? 0;
+  const { offers } = requireObject(list, 200, "Household offer list");
+  if (!Array.isArray(offers)) throw new Error("The household offer list is missing its offers.");
+  return offers.length;
 };
 
 describe("floor: refusal", () => {
@@ -90,7 +92,8 @@ describe("floor: refusal", () => {
       })),
       { household }
     );
-    await call("POST", "/offers", body);
+    const refused = await call("POST", "/offers", body);
+    expect(requireObject(refused, 422, "Exploration refusal").error === "exploration_floor").toBe(true);
     expect(await countOf(household)).toBe(before);
   });
 });
@@ -187,16 +190,10 @@ describe("floor: the boundary", () => {
   });
 
   test("one short of the floor is refused", async () => {
-    // NOTE (mutation check, 2026-09-09): floor_off_by_one, and this probe
-    // catches it only when the suite runs at a rate above 0.5. At the default
-    // 0.2 with five products the floor is one, and the probe returns early
-    // because "one short" is zero, which the probes above already cover. It
-    // was verified by running the whole suite at a rate of 0.6.
-    // NOTE (mutation check, 2026-09-08): floor_off_by_one, run at a rate
-    // of 0.6 so that the floor is above one and this probe does not skip.
-    // This assertion failed with 201.
+    // NOTE (historical mutation check, 2026-09-08): floor_off_by_one
+    // returned 201 at a rate of 0.6. Always check the one-short boundary,
+    // including zero when the floor is one.
     const required = floorFor(n);
-    if (required < 2) return; // the floor is one; zero is covered above
     const body = offerBody(
       PRODUCTS.map((product, i) => ({
         product,
@@ -308,10 +305,9 @@ describe("floor: the floor cannot be padded (§5.1)", () => {
     // probe passed under the mutation for four days. Measured: pad_the_floor
     // failed no conformance probe and only the engine's own unit test.
     //
-    // So the first offer teaches the household exactly one product and leaves
-    // the rest novel. The padded offer then meets the count using only that
-    // product, and a correct engine refuses it for the floor while an engine
-    // that counts without qualifying accepts it.
+    // The first offer teaches the household one product and leaves the rest
+    // novel. The padded offer marks exactly the required number, including
+    // that known product, so the check must reject its classification.
     const known = PRODUCTS[0]!;
     const household = freshHousehold();
     const first = await call("POST", "/offers", offerBody(
@@ -320,7 +316,7 @@ describe("floor: the floor cannot be padded (§5.1)", () => {
     ));
     expect(first.status).toBe(201);
     const offer = first.body as { id: string; candidates: { id: string }[] };
-    await call("POST", `/offers/${offer.id}/present`, {});
+    expect((await call("POST", `/offers/${segment(offer.id)}/present`, {})).status).toBe(200);
     const decided = await decide(offer.id, {
       decisions: [{ candidate: offer.candidates[0]!.id, valence: "kept", kept_as: "self" }],
     });
@@ -332,17 +328,15 @@ describe("floor: the floor cannot be padded (§5.1)", () => {
     // reason left to refuse is the floor.
     const required = floorFor(PRODUCTS.length);
     const padded = offerBody(
-      PRODUCTS.map((product) => ({
+      PRODUCTS.map((product, index) => ({
         product,
         predicted_conversion: product === known ? 0.95 : 0.9,
-        is_exploration: product === known,
+        is_exploration: index < required,
       })),
       { household }
     );
     const refused = await call("POST", "/offers", padded);
-    expect(required).toBe(1); // the construction above marks exactly one
-    expect(refused.status).toBe(422);
-    expect(refused.text.toLowerCase()).toContain("exploration");
+    expect(requireObject(refused, 422, "Known product refusal").error === "not_exploration").toBe(true);
   });
 });
 
@@ -373,7 +367,7 @@ describe("floor: a presenter is a key, not a name (§5.2)", () => {
     // presenter is registered and not root-endorsed, which is what a rename
     // looks like from outside, and a household is entitled to see it.
     const rooted = await createConformingOffer();
-    const readRooted = await call("GET", `/offers/${rooted.id}`);
+    const readRooted = await call("GET", `/offers/${segment(rooted.id)}`);
     expect(readRooted.status).toBe(200);
     expect((readRooted.body as { presenter_attested: boolean }).presenter_attested).toBe(true);
 
