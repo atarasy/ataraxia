@@ -104,3 +104,19 @@ export async function sendProbe(
     clearTimeout(timeout);
   }
 }
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function requireObject(response: Probe, status: number, label: string) {
+  if (response.status !== status || !isRecord(response.body)) {
+    throw new Error(`${label}: expected status ${status} and a JSON object, got ${response.status}`);
+  }
+  return response.body;
+}
+
+export function segment(id: string): string {
+  if (!id || id === "." || id === "..") throw new Error("Invalid path segment");
+  return encodeURIComponent(id);
+}

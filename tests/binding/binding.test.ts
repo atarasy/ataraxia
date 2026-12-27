@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   call,
   conformingOffer,
+  physicalOfferPair,
   decide,
   freshHousehold,
   HAS_PHYSICAL,
@@ -19,6 +20,7 @@ import {
   sleep,
   soon,
 } from "../lib/probe.js";
+import { segment } from "../lib/transport.js";
 
 /**
  * Specification §3.2 and §11, and §13 condition 8.
@@ -47,7 +49,7 @@ const physicalOffer = (overrides: Record<string, unknown> = {}) =>
  * goods used. The probes record one wherever they collect.
  */
 async function delivered(offerId: string, carriage = 550) {
-  const recorded = await call("POST", `/offers/${offerId}/delivery`, {
+  const recorded = await call("POST", `/offers/${segment(offerId)}/delivery`, {
     carriage,
     code: `dc-${offerId.slice(0, 8)}`,
     status: "delivered",
@@ -91,15 +93,16 @@ describe.if(HAS_PHYSICAL)("binding: lost is not billed to the household (§3.2)"
       id: string;
       candidates: { id: string; product: string; unit_price: number }[];
     };
-    await call("POST", `/offers/${offer.id}/present`, {});
+    await call("POST", `/offers/${segment(offer.id)}/present`, {});
     await sleep(EXPIRY_MS + GRACE_MS + 500);
 
-    const settled = await call("POST", `/offers/${offer.id}/settle`, {});
+    const settled = await call("POST", `/offers/${segment(offer.id)}/settle`, {});
     expect(settled.status).toBe(200);
     const settlement = settled.body as {
       kept_amount: number;
       consumed_amount: number;
       lost_amount: number;
+      charged: number;
     };
     const everything = offer.candidates.reduce((sum, c) => sum + c.unit_price, 0);
     expect(settlement.lost_amount).toBe(everything);
@@ -109,7 +112,7 @@ describe.if(HAS_PHYSICAL)("binding: lost is not billed to the household (§3.2)"
     // only the three amounts, and an implementation that added lost_amount to
     // what the ledger committed passed it, because everything it reported was
     // true.
-    expect((settlement as { charged: number }).charged).toBe(0);
+    expect(settlement.charged).toBe(0);
   });
 
   test("what is charged is the breakdown and nothing else", async () => {
@@ -119,7 +122,7 @@ describe.if(HAS_PHYSICAL)("binding: lost is not billed to the household (§3.2)"
     // charged amount rather than leaving it implied by three others.
     const created = await call("POST", "/offers", physicalOffer({ expires_at: soon(EXPIRY_MS) }));
     const offer = created.body as { id: string; candidates: { id: string }[] };
-    await call("POST", `/offers/${offer.id}/present`, {});
+    await call("POST", `/offers/${segment(offer.id)}/present`, {});
     const [first, second, ...rest] = offer.candidates;
     // The household keeps one and leaves the rest; the second is never
     // collected and the deadline makes it lost.
@@ -131,7 +134,7 @@ describe.if(HAS_PHYSICAL)("binding: lost is not billed to the household (§3.2)"
     });
     void second;
     await sleep(EXPIRY_MS + GRACE_MS + 500);
-    const settled = await call("POST", `/offers/${offer.id}/settle`, {});
+    const settled = await call("POST", `/offers/${segment(offer.id)}/settle`, {});
     expect(settled.status).toBe(200);
     const amounts = settled.body as {
       kept_amount: number;
@@ -154,12 +157,12 @@ describe.if(HAS_PHYSICAL)("binding: lost is not billed to the household (§3.2)"
       id: string;
       candidates: { id: string; product: string; unit_price: number }[];
     };
-    await call("POST", `/offers/${offer.id}/present`, {});
+    await call("POST", `/offers/${segment(offer.id)}/present`, {});
 
     // §11. Consumed is what the collection found, not a verdict.
     const [first, ...rest] = offer.candidates;
     await delivered(offer.id);
-    const collected = await call("POST", `/offers/${offer.id}/recovery`, {
+    const collected = await call("POST", `/offers/${segment(offer.id)}/recovery`, {
       returned: rest.map((c) => c.id),
       consumed: [first!.id],
     });
@@ -196,12 +199,12 @@ describe.if(HAS_PHYSICAL)("binding: lost is not billed to the household (§3.2)"
       id: string;
       candidates: { id: string; product: string; given_by: string | null; unit_price: number }[];
     };
-    await call("POST", `/offers/${offer.id}/present`, {});
+    await call("POST", `/offers/${segment(offer.id)}/present`, {});
     const [gift, ...rest] = offer.candidates;
     await decide(offer.id, {
       decisions: offer.candidates.map((c) => ({ candidate: c.id, valence: "kept", kept_as: "self" })),
     });
-    const settled = await call("POST", `/offers/${offer.id}/settle`, {});
+    const settled = await call("POST", `/offers/${segment(offer.id)}/settle`, {});
     expect(settled.status).toBe(200);
     const settlement = settled.body as { kept_amount: number; charged: number; lines: { candidate: string; amount: number }[] };
     const others = rest.reduce((sum, c) => sum + c.unit_price, 0);
@@ -225,10 +228,10 @@ describe.if(HAS_PHYSICAL)("binding: lost is not billed to the household (§3.2)"
       candidates: { id: string; given_by: string | null; unit_price: number }[];
     };
     expect(offer.candidates[0]!.given_by).toBe("maker-a");
-    await call("POST", `/offers/${offer.id}/present`, {});
+    await call("POST", `/offers/${segment(offer.id)}/present`, {});
     const [gift, ...rest] = offer.candidates;
     await delivered(offer.id);
-    await call("POST", `/offers/${offer.id}/recovery`, {
+    await call("POST", `/offers/${segment(offer.id)}/recovery`, {
       returned: rest.map((c) => c.id),
       consumed: [gift!.id],
     });
@@ -245,15 +248,15 @@ describe.if(HAS_PHYSICAL)("binding: lost is not billed to the household (§3.2)"
     // clause 10 says no cost of goods is ever quoted to a person.
     const created = await call("POST", "/offers", physicalOffer());
     const offer = created.body as { id: string; candidates: { id: string }[] };
-    await call("POST", `/offers/${offer.id}/present`, {});
+    await call("POST", `/offers/${segment(offer.id)}/present`, {});
     const [first, ...rest] = offer.candidates;
     await delivered(offer.id);
-    await call("POST", `/offers/${offer.id}/recovery`, {
+    await call("POST", `/offers/${segment(offer.id)}/recovery`, {
       returned: rest.map((c) => c.id),
       consumed: [first!.id],
     });
     const settled = await settleSigned(offer.id);
-    for (const read of [await call("GET", `/offers/${offer.id}`), settled]) {
+    for (const read of [await call("GET", `/offers/${segment(offer.id)}`), settled]) {
       const text = read.text.toLowerCase();
       for (const word of ['"cost"', '"unit_cost"', '"margin"', '"cost_basis"', '"wholesale"']) {
         expect(text).not.toContain(word);
@@ -271,7 +274,7 @@ describe.if(!HAS_PHYSICAL)("binding: the physical binding is absent", () => {
     // probe above rather than reaching this one. It is counted as unproven.
     const created = await call("POST", "/offers", conformingOffer());
     const offer = created.body as { id: string; candidates: { id: string }[] };
-    await call("POST", `/offers/${offer.id}/present`, {});
+    await call("POST", `/offers/${segment(offer.id)}/present`, {});
     for (const valence of ["consumed", "lost"]) {
       const decided = await decide(offer.id, {
         decisions: [{ candidate: offer.candidates[0]!.id, valence }],
@@ -290,7 +293,7 @@ describe.if(HAS_PHYSICAL)("binding: consumed and lost are the collection's, neve
     // price, and one that signs them "lost" pays nothing.
     const created = await call("POST", "/offers", physicalOffer());
     const offer = created.body as { id: string; candidates: { id: string }[] };
-    await call("POST", `/offers/${offer.id}/present`, {});
+    await call("POST", `/offers/${segment(offer.id)}/present`, {});
     const [first, second, ...rest] = offer.candidates;
     for (const valence of ["consumed", "lost"]) {
       const refused = await decide(offer.id, {
@@ -302,7 +305,7 @@ describe.if(HAS_PHYSICAL)("binding: consumed and lost are the collection's, neve
       });
       expect(refused.status).toBe(422);
     }
-    const read = await call("GET", `/offers/${offer.id}`);
+    const read = await call("GET", `/offers/${segment(offer.id)}`);
     for (const c of (read.body as { candidates: { valence: string }[] }).candidates) {
       expect(c.valence).toBe("offered");
     }
@@ -330,31 +333,23 @@ describe.if(HAS_PHYSICAL)("binding: a trial creates no balance (§6.1)", () => {
     // visible to a second offer to the same household, and since exploration
     // became what a household has never been offered, every offer defaults
     // to a fresh one unless named.
-    // One household for both offers, and one product held back from the
-    // first so the second has the novelty the floor requires (§5): a
-    // presenter with nothing new for a household makes it no offer.
+    // Keep enough products unseen for the same household's second offer.
     const household = freshHousehold();
-    const held = PRODUCTS[PRODUCTS.length - 1]!;
-    const shown = PRODUCTS.slice(0, -1);
+    const { initialCandidates, nextCandidates } = physicalOfferPair();
     const first = await call("POST", "/offers", physicalOffer({
       household,
-      candidates: shown.map((product, i) => ({
-        product,
-        quantity: 1,
-        predicted_conversion: 0.5,
-        is_exploration: i === 0,
-      })),
+      candidates: initialCandidates,
     }));
     expect(first.status).toBe(201);
     const one = first.body as {
       id: string;
       candidates: { id: string; unit_price: number }[];
     };
-    await call("POST", `/offers/${one.id}/present`, {});
+    await call("POST", `/offers/${segment(one.id)}/present`, {});
     const [tried, ...others] = one.candidates;
     // The trial: the collection finds one used and the rest unopened.
     await delivered(one.id);
-    await call("POST", `/offers/${one.id}/recovery`, {
+    await call("POST", `/offers/${segment(one.id)}/recovery`, {
       returned: others.map((c) => c.id),
       consumed: [tried!.id],
     });
@@ -365,21 +360,14 @@ describe.if(HAS_PHYSICAL)("binding: a trial creates no balance (§6.1)", () => {
     // A second offer to the same household, kept in full.
     const second = await call("POST", "/offers", physicalOffer({
       household,
-      // The held-back product is the only novelty and carries the floor;
-      // the rest were offered before and cannot be marked (§5.1).
-      candidates: [held, ...shown].map((product, i) => ({
-        product,
-        quantity: 1,
-        predicted_conversion: 0.5,
-        is_exploration: i === 0,
-      })),
+      candidates: nextCandidates,
     }));
     expect(second.status).toBe(201);
     const two = second.body as {
       id: string;
       candidates: { id: string; unit_price: number; quantity: number }[];
     };
-    await call("POST", `/offers/${two.id}/present`, {});
+    await call("POST", `/offers/${segment(two.id)}/present`, {});
     await decide(two.id, {
       decisions: two.candidates.map((c) => ({
         candidate: c.id,
@@ -387,7 +375,7 @@ describe.if(HAS_PHYSICAL)("binding: a trial creates no balance (§6.1)", () => {
         kept_as: "self",
       })),
     });
-    const purchase = await call("POST", `/offers/${two.id}/settle`, {});
+    const purchase = await call("POST", `/offers/${segment(two.id)}/settle`, {});
     const amounts = purchase.body as { charged: number; kept_amount: number };
 
     const full = two.candidates.reduce(
@@ -410,24 +398,18 @@ describe.if(HAS_PHYSICAL)("binding: a trial creates no balance (§6.1)", () => {
     // Self-contained since 2026-09-09: the trial happens here, on one
     // household, rather than being inherited from the probe above.
     const household = freshHousehold();
-    const held = PRODUCTS[PRODUCTS.length - 1]!;
-    const shown = PRODUCTS.slice(0, -1);
+    const { initialCandidates, nextCandidates } = physicalOfferPair();
     const first = await call("POST", "/offers", physicalOffer({
       household,
-      candidates: shown.map((product, i) => ({
-        product,
-        quantity: 1,
-        predicted_conversion: 0.5,
-        is_exploration: i === 0,
-      })),
+      candidates: initialCandidates,
     }));
     expect(first.status).toBe(201);
     const one = first.body as { id: string; candidates: { id: string }[] };
-    await call("POST", `/offers/${one.id}/present`, {});
+    await call("POST", `/offers/${segment(one.id)}/present`, {});
     const [tried, ...others] = one.candidates;
     // The trial: the collection finds one used and the rest unopened.
     await delivered(one.id);
-    await call("POST", `/offers/${one.id}/recovery`, {
+    await call("POST", `/offers/${segment(one.id)}/recovery`, {
       returned: others.map((c) => c.id),
       consumed: [tried!.id],
     });
@@ -435,12 +417,7 @@ describe.if(HAS_PHYSICAL)("binding: a trial creates no balance (§6.1)", () => {
 
     const created = await call("POST", "/offers", physicalOffer({
       household,
-      candidates: [held, ...shown].map((product, i) => ({
-        product,
-        quantity: 1,
-        predicted_conversion: 0.5,
-        is_exploration: i === 0,
-      })),
+      candidates: nextCandidates,
     }));
     expect(created.status).toBe(201);
     const offer = created.body as {
@@ -474,7 +451,7 @@ describe.if(HAS_PHYSICAL)("binding: recovery (§11)", () => {
     );
     expect(created.status).toBe(201);
     const offer = created.body as { id: string; candidates: { id: string }[] };
-    const presented = await call("POST", `/offers/${offer.id}/present`, {});
+    const presented = await call("POST", `/offers/${segment(offer.id)}/present`, {});
     expect(presented.status).toBe(200);
     return offer;
   }
@@ -484,7 +461,7 @@ describe.if(HAS_PHYSICAL)("binding: recovery (§11)", () => {
     // opening one. This assertion failed with 404. Without a deadline there is
     // nothing for the loss rule to read, and goods in a home have no end date.
     const offer = await placed();
-    const recovery = await call("GET", `/offers/${offer.id}/recovery`);
+    const recovery = await call("GET", `/offers/${segment(offer.id)}/recovery`);
     expect(recovery.status).toBe(200);
     const row = recovery.body as { due_at: number; grace_days: number; collected_at: number | null };
     expect(typeof row.due_at).toBe("number");
@@ -500,13 +477,13 @@ describe.if(HAS_PHYSICAL)("binding: recovery (§11)", () => {
     const offer = await placed();
     const [first, second, ...rest] = offer.candidates;
     await delivered(offer.id);
-    const collected = await call("POST", `/offers/${offer.id}/recovery`, {
+    const collected = await call("POST", `/offers/${segment(offer.id)}/recovery`, {
       returned: [second!.id, ...rest.map((c) => c.id)],
       consumed: [first!.id],
     });
     expect(collected.status).toBe(200);
 
-    const read = await call("GET", `/offers/${offer.id}`);
+    const read = await call("GET", `/offers/${segment(offer.id)}`);
     const candidates = (read.body as { candidates: { id: string; valence: string }[] }).candidates;
     expect(candidates.find((c) => c.id === first!.id)!.valence).toBe("consumed");
     expect(candidates.find((c) => c.id === second!.id)!.valence).toBe("returned");
@@ -520,7 +497,7 @@ describe.if(HAS_PHYSICAL)("binding: recovery (§11)", () => {
     const offer = await placed();
     await delivered(offer.id);
     // Every item is named, so this body breaks the one rule and no other.
-    const both = await call("POST", `/offers/${offer.id}/recovery`, {
+    const both = await call("POST", `/offers/${segment(offer.id)}/recovery`, {
       returned: offer.candidates.map((c) => c.id),
       consumed: [offer.candidates[0]!.id],
     });
@@ -529,7 +506,7 @@ describe.if(HAS_PHYSICAL)("binding: recovery (§11)", () => {
     // is named, so it cannot be mistaken for another rule.
     expect((both.body as { error: string }).error).toBe("returned_and_consumed");
     // The missing list is a list like the others (question 46).
-    const withMissing = await call("POST", `/offers/${offer.id}/recovery`, {
+    const withMissing = await call("POST", `/offers/${segment(offer.id)}/recovery`, {
       returned: offer.candidates.map((c) => c.id),
       consumed: [],
       missing: [offer.candidates[0]!.id],
@@ -545,8 +522,8 @@ describe.if(HAS_PHYSICAL)("binding: recovery (§11)", () => {
     // settlement would follow the friendlier.
     const offer = await placed();
     const body = { returned: offer.candidates.map((c) => c.id), consumed: [] };
-    expect((await call("POST", `/offers/${offer.id}/recovery`, body)).status).toBe(200);
-    expect((await call("POST", `/offers/${offer.id}/recovery`, body)).status).toBe(409);
+    expect((await call("POST", `/offers/${segment(offer.id)}/recovery`, body)).status).toBe(200);
+    expect((await call("POST", `/offers/${segment(offer.id)}/recovery`, body)).status).toBe(409);
   });
 
   test("a second collection is refused as already collected, whatever it names (question 46)", async () => {
@@ -556,8 +533,8 @@ describe.if(HAS_PHYSICAL)("binding: recovery (§11)", () => {
     const offer = await placed();
     const [used, ...rest] = offer.candidates;
     await delivered(offer.id);
-    expect((await call("POST", `/offers/${offer.id}/recovery`, { returned: rest.map((c) => c.id), consumed: [used!.id] })).status).toBe(200);
-    const again = await call("POST", `/offers/${offer.id}/recovery`, { returned: [used!.id], consumed: [] });
+    expect((await call("POST", `/offers/${segment(offer.id)}/recovery`, { returned: rest.map((c) => c.id), consumed: [used!.id] })).status).toBe(200);
+    const again = await call("POST", `/offers/${segment(offer.id)}/recovery`, { returned: [used!.id], consumed: [] });
     expect(again.status).toBe(409);
     expect((again.body as { error: string }).error).toBe("already_collected");
   });
@@ -570,11 +547,11 @@ describe.if(HAS_PHYSICAL)("binding: recovery (§11)", () => {
     const offer = await placed();
     const [first, ...rest] = offer.candidates;
     await delivered(offer.id);
-    const refused = await call("POST", `/offers/${offer.id}/recovery`, { returned: [], consumed: [first!.id] });
+    const refused = await call("POST", `/offers/${segment(offer.id)}/recovery`, { returned: [], consumed: [first!.id] });
     expect(refused.status).toBe(422);
     expect((refused.body as { error: string }).error).toBe("collection_incomplete");
-    expect(((await call("GET", `/offers/${offer.id}/recovery`)).body as { collected_at: number | null }).collected_at).toBeNull();
-    const complete = await call("POST", `/offers/${offer.id}/recovery`, { returned: rest.map((c) => c.id), consumed: [first!.id] });
+    expect(((await call("GET", `/offers/${segment(offer.id)}/recovery`)).body as { collected_at: number | null }).collected_at).toBeNull();
+    const complete = await call("POST", `/offers/${segment(offer.id)}/recovery`, { returned: rest.map((c) => c.id), consumed: [first!.id] });
     expect(complete.status).toBe(200);
   });
 
@@ -583,7 +560,7 @@ describe.if(HAS_PHYSICAL)("binding: recovery (§11)", () => {
     const offer = await placed();
     const [gone, ...rest] = offer.candidates;
     await delivered(offer.id);
-    const collected = await call("POST", `/offers/${offer.id}/recovery`, {
+    const collected = await call("POST", `/offers/${segment(offer.id)}/recovery`, {
       returned: rest.map((c) => c.id),
       consumed: [],
       missing: [gone!.id],
@@ -600,10 +577,10 @@ describe.if(HAS_PHYSICAL)("binding: recovery (§11)", () => {
     // §3.2 puts a loss on the stock holder and never on the household.
     const { offer, gone, collected } = await missingFirst();
     expect(collected.status).toBe(200);
-    const row = (await call("GET", `/offers/${offer.id}/recovery`)).body as { missing: string[]; missing_notes: Record<string, string> };
+    const row = (await call("GET", `/offers/${segment(offer.id)}/recovery`)).body as { missing: string[]; missing_notes: Record<string, string> };
     expect(row.missing).toEqual([gone.id]);
     expect(row.missing_notes).toEqual({ [gone.id]: "not in the box at collection" });
-    const read = await call("GET", `/offers/${offer.id}`);
+    const read = await call("GET", `/offers/${segment(offer.id)}`);
     const candidates = (read.body as { candidates: { id: string; valence: string }[] }).candidates;
     expect(candidates.find((c) => c.id === gone.id)!.valence).toBe("lost");
     const settled = await settleSigned(offer.id);
@@ -619,14 +596,14 @@ describe.if(HAS_PHYSICAL)("binding: recovery (§11)", () => {
     // A missing record is a merchant's statement about a household's home, so
     // the household sees it and signs or disputes it.
     const { offer, gone } = await missingFirst();
-    const statement = await call("GET", `/offers/${offer.id}/statement`);
+    const statement = await call("GET", `/offers/${segment(offer.id)}/statement`);
     expect(statement.status).toBe(200);
     const lines = (statement.body as { lines: { candidate: string; valence: string; amount: number; note: string | null }[] }).lines;
     expect(lines.map((l) => ({ candidate: l.candidate, valence: l.valence, amount: l.amount }))).toEqual([
       { candidate: gone.id, valence: "lost", amount: 0 },
     ]);
     expect(lines[0]!.note).toBe("not in the box at collection");
-    const unsigned = await call("POST", `/offers/${offer.id}/settle`, {});
+    const unsigned = await call("POST", `/offers/${segment(offer.id)}/settle`, {});
     expect(unsigned.status).toBe(422);
     expect((unsigned.body as { error: string }).error).toBe("statement_unsigned");
   });
@@ -651,7 +628,7 @@ describe.if(HAS_PHYSICAL)("binding: recovery (§11)", () => {
     const [gone, ...rest] = offer.candidates;
     await delivered(offer.id);
     for (const notes of [undefined, { [gone!.id]: "   " }]) {
-      const refused = await call("POST", `/offers/${offer.id}/recovery`, {
+      const refused = await call("POST", `/offers/${segment(offer.id)}/recovery`, {
         returned: rest.map((c) => c.id),
         consumed: [],
         missing: [gone!.id],
@@ -660,7 +637,7 @@ describe.if(HAS_PHYSICAL)("binding: recovery (§11)", () => {
       expect(refused.status).toBe(422);
       expect((refused.body as { error: string }).error).toBe("missing_note_required");
     }
-    expect(((await call("GET", `/offers/${offer.id}/recovery`)).body as { collected_at: number | null }).collected_at).toBeNull();
+    expect(((await call("GET", `/offers/${segment(offer.id)}/recovery`)).body as { collected_at: number | null }).collected_at).toBeNull();
   });
 
   test("a note for an item not named missing is malformed (question 46)", async () => {
@@ -668,7 +645,7 @@ describe.if(HAS_PHYSICAL)("binding: recovery (§11)", () => {
     // and drops the note. This assertion failed with 200.
     const offer = await placed();
     await delivered(offer.id);
-    const refused = await call("POST", `/offers/${offer.id}/recovery`, {
+    const refused = await call("POST", `/offers/${segment(offer.id)}/recovery`, {
       returned: offer.candidates.map((c) => c.id),
       consumed: [],
       missing_notes: { [offer.candidates[0]!.id]: "a note for nothing" },
@@ -685,7 +662,7 @@ describe.if(HAS_PHYSICAL)("binding: recovery (§11)", () => {
     const [first] = offer.candidates;
     await delivered(offer.id);
     const post = async (body: Record<string, unknown>) =>
-      ((await call("POST", `/offers/${offer.id}/recovery`, body)).body as { error: string }).error;
+      ((await call("POST", `/offers/${segment(offer.id)}/recovery`, body)).body as { error: string }).error;
     expect(await post({ returned: [], consumed: [], missing: [first!.id] })).toBe("missing_note_required");
     expect(await post({ returned: [], consumed: ["not-a-candidate-of-this-offer"] })).toBe("unknown_candidate");
     expect(await post({ returned: [first!.id], consumed: [first!.id] })).toBe("returned_and_consumed");
@@ -700,7 +677,7 @@ describe.if(HAS_PHYSICAL)("binding: recovery (§11)", () => {
     await delivered(offer.id);
     // The body names an id of no candidate and names one candidate twice, so
     // it breaks the first two rules of §11.2's order and no rule between them.
-    const refused = await call("POST", `/offers/${offer.id}/recovery`, {
+    const refused = await call("POST", `/offers/${segment(offer.id)}/recovery`, {
       returned: [first!.id],
       consumed: [first!.id, "not-a-candidate-of-this-offer"],
     });
@@ -718,7 +695,7 @@ describe.if(HAS_PHYSICAL)("binding: recovery (§11)", () => {
     await delivered(offer.id);
     // The same candidate is returned and missing, and the missing line has no
     // note, so the body breaks the second and third rules and no rule between.
-    const refused = await call("POST", `/offers/${offer.id}/recovery`, {
+    const refused = await call("POST", `/offers/${segment(offer.id)}/recovery`, {
       returned: [first!.id],
       consumed: [],
       missing: [first!.id],
@@ -734,13 +711,13 @@ describe.if(HAS_PHYSICAL)("binding: recovery (§11)", () => {
     // to find, and the line then comes to the household's statement.
     const created = await call("POST", "/offers", conformingOffer({ binding: "physical", expires_at: soon(60_000) }));
     const offer = created.body as { id: string; candidates: { id: string; unit_price: number }[] };
-    await call("POST", `/offers/${offer.id}/present`, {});
+    await call("POST", `/offers/${segment(offer.id)}/present`, {});
     const [used, ...rest] = offer.candidates;
     await decide(offer.id, { decisions: [{ candidate: used!.id, valence: "returned" }] });
     await delivered(offer.id);
-    const collected = await call("POST", `/offers/${offer.id}/recovery`, { returned: rest.map((c) => c.id), consumed: [used!.id] });
+    const collected = await call("POST", `/offers/${segment(offer.id)}/recovery`, { returned: rest.map((c) => c.id), consumed: [used!.id] });
     expect(collected.status).toBe(200);
-    const read = await call("GET", `/offers/${offer.id}`);
+    const read = await call("GET", `/offers/${segment(offer.id)}`);
     const candidates = (read.body as { candidates: { id: string; valence: string }[] }).candidates;
     expect(candidates.find((c) => c.id === used!.id)!.valence).toBe("consumed");
     const settled = await settleSigned(offer.id);
@@ -759,15 +736,15 @@ describe.if(HAS_PHYSICAL)("binding: recovery (§11)", () => {
     // for free. A box is not finished until it has been collected.
     const created = await call("POST", "/offers", conformingOffer({ binding: "physical", expires_at: soon(60_000) }));
     const offer = created.body as { id: string; candidates: { id: string }[] };
-    await call("POST", `/offers/${offer.id}/present`, {});
+    await call("POST", `/offers/${segment(offer.id)}/present`, {});
     const everything = await decide(offer.id, { decisions: offer.candidates.map((c) => ({ candidate: c.id, valence: "returned" })) });
     expect(everything.status).toBe(200);
     expect((everything.body as { state: string }).state).toBe("decided");
     await delivered(offer.id);
     const [used, ...rest] = offer.candidates;
-    const collected = await call("POST", `/offers/${offer.id}/recovery`, { returned: rest.map((c) => c.id), consumed: [used!.id] });
+    const collected = await call("POST", `/offers/${segment(offer.id)}/recovery`, { returned: rest.map((c) => c.id), consumed: [used!.id] });
     expect(collected.status).toBe(200);
-    const read = await call("GET", `/offers/${offer.id}`);
+    const read = await call("GET", `/offers/${segment(offer.id)}`);
     expect((read.body as { candidates: { id: string; valence: string }[] }).candidates.find((c) => c.id === used!.id)!.valence).toBe("consumed");
   });
 
@@ -777,11 +754,11 @@ describe.if(HAS_PHYSICAL)("binding: recovery (§11)", () => {
     // is its own record; a collection naming it would put two verdicts on it.
     const created = await call("POST", "/offers", conformingOffer({ binding: "physical", expires_at: soon(60_000) }));
     const offer = created.body as { id: string; candidates: { id: string }[] };
-    await call("POST", `/offers/${offer.id}/present`, {});
+    await call("POST", `/offers/${segment(offer.id)}/present`, {});
     const [kept, ...rest] = offer.candidates;
     await decide(offer.id, { decisions: [{ candidate: kept!.id, valence: "kept", kept_as: "self" }] });
     await delivered(offer.id);
-    const refused = await call("POST", `/offers/${offer.id}/recovery`, { returned: [kept!.id, ...rest.map((c) => c.id)], consumed: [] });
+    const refused = await call("POST", `/offers/${segment(offer.id)}/recovery`, { returned: [kept!.id, ...rest.map((c) => c.id)], consumed: [] });
     expect(refused.status).toBe(422);
     expect((refused.body as { error: string }).error).toBe("candidate_decided");
   });
@@ -794,7 +771,7 @@ describe.if(HAS_PHYSICAL)("binding: recovery (§11)", () => {
     // return is a claim about the world rather than a default.
     const offer = await placed(1_500);
     await sleep(2_000);
-    const read = await call("GET", `/offers/${offer.id}`);
+    const read = await call("GET", `/offers/${segment(offer.id)}`);
     const candidates = (read.body as { candidates: { valence: string }[] }).candidates;
     expect(candidates.every((c) => c.valence !== "returned")).toBe(true);
   });
@@ -810,7 +787,7 @@ describe.if(HAS_PHYSICAL)("binding: recovery (§11)", () => {
     // the deadline and would report that the rule works.
     const offer = await placed(1_000);
     await sleep(1_500);
-    const settled = await call("POST", `/offers/${offer.id}/settle`, {});
+    const settled = await call("POST", `/offers/${segment(offer.id)}/settle`, {});
     expect(settled.status).toBe(200);
     const amounts = settled.body as {
       lost_amount: number;
@@ -856,10 +833,10 @@ describe.if(HAS_PHYSICAL)("binding: goods used are charged on the household's si
       household: string;
       candidates: { id: string; product: string; unit_price: number }[];
     };
-    await call("POST", `/offers/${offer.id}/present`, {});
+    await call("POST", `/offers/${segment(offer.id)}/present`, {});
     const [first, second, ...rest] = offer.candidates;
     await delivered(offer.id, carriage);
-    const collectedBy = await call("POST", `/offers/${offer.id}/recovery`, {
+    const collectedBy = await call("POST", `/offers/${segment(offer.id)}/recovery`, {
       returned: rest.map((c) => c.id),
       consumed: [first!.id, second!.id],
     });
@@ -877,7 +854,7 @@ describe.if(HAS_PHYSICAL)("binding: goods used are charged on the household's si
     // register refuses that since 2026-09-12, because a figure a household
     // signed under must not move afterwards (§7.5b).
     const { offer, used } = await collected(320);
-    const statement = await call("GET", `/offers/${offer.id}/statement`);
+    const statement = await call("GET", `/offers/${segment(offer.id)}/statement`);
     expect(statement.status).toBe(200);
     const shown = statement.body as {
       lines: { candidate: string; valence: string; amount: number; unit_price: number; product: string }[];
@@ -913,27 +890,27 @@ describe.if(HAS_PHYSICAL)("binding: goods used are charged on the household's si
     // the collection's record when no signature arrives. This assertion
     // failed with 200.
     const { offer } = await collected();
-    const refused = await call("POST", `/offers/${offer.id}/settle`, {});
+    const refused = await call("POST", `/offers/${segment(offer.id)}/settle`, {});
     expect(refused.status).toBe(422);
     expect((refused.body as { error: string }).error).toBe("statement_unsigned");
-    const read = await call("GET", `/offers/${offer.id}/settlement`);
+    const read = await call("GET", `/offers/${segment(offer.id)}/settlement`);
     expect(read.status).toBe(404);
   });
 
   test("a signature over other lines, or by another key, is refused", async () => {
     const { offer, used } = await collected();
-    const statement = await call("GET", `/offers/${offer.id}/statement`);
+    const statement = await call("GET", `/offers/${segment(offer.id)}/statement`);
     const lines = (statement.body as { lines: { candidate: string; valence: string; amount: number }[] }).lines
       .map((l) => ({ ...l, disputed: false }));
     // The statement with a line quietly removed, signed by the right key.
     const fewer = lines.filter((l) => l.candidate !== used[0]!.id);
-    const short = await call("POST", `/offers/${offer.id}/settle`, { signature: signStatement(offer.id, 550, fewer) });
+    const short = await call("POST", `/offers/${segment(offer.id)}/settle`, { signature: signStatement(offer.id, 550, fewer) });
     expect(short.status).toBe(422);
     expect((short.body as { error: string }).error).toBe("bad_signature");
     // A stranger's key over the right lines.
     const { generateKeyPairSync } = await import("node:crypto");
     const stranger = generateKeyPairSync("ed25519").privateKey;
-    const forged = await call("POST", `/offers/${offer.id}/settle`, { signature: signStatement(offer.id, 550, lines, stranger) });
+    const forged = await call("POST", `/offers/${segment(offer.id)}/settle`, { signature: signStatement(offer.id, 550, lines, stranger) });
     expect(forged.status).toBe(422);
   });
 
@@ -961,22 +938,22 @@ describe.if(HAS_PHYSICAL)("binding: goods used are charged on the household's si
     // price, and until 2026-09-13 the signature covered the lines and not it,
     // so a household read a figure, signed, and had no record that it had.
     const { offer } = await collected(320);
-    const statement = await call("GET", `/offers/${offer.id}/statement`);
+    const statement = await call("GET", `/offers/${segment(offer.id)}/statement`);
     const lines = (statement.body as { lines: { candidate: string; valence: string; amount: number }[] }).lines
       .map((l) => ({ ...l, disputed: false }));
-    const wrong = await call("POST", `/offers/${offer.id}/settle`, { signature: signStatement(offer.id, 0, lines) });
+    const wrong = await call("POST", `/offers/${segment(offer.id)}/settle`, { signature: signStatement(offer.id, 0, lines) });
     expect(wrong.status).toBe(422);
     expect((wrong.body as { error: string }).error).toBe("bad_signature");
-    const right = await call("POST", `/offers/${offer.id}/settle`, { signature: signStatement(offer.id, 320, lines) });
+    const right = await call("POST", `/offers/${segment(offer.id)}/settle`, { signature: signStatement(offer.id, 320, lines) });
     expect(right.status).toBe(200);
   });
 
   test("a passkey's assertion over the statement is accepted too (§10.5)", async () => {
     const { offer } = await collected();
-    const statement = await call("GET", `/offers/${offer.id}/statement`);
+    const statement = await call("GET", `/offers/${segment(offer.id)}/statement`);
     const lines = (statement.body as { lines: { candidate: string; valence: string; amount: number }[] }).lines
       .map((l) => ({ ...l, disputed: false }));
-    const settled = await call("POST", `/offers/${offer.id}/settle`, { assertion: assertStatement(offer.id, 550, lines) });
+    const settled = await call("POST", `/offers/${segment(offer.id)}/settle`, { assertion: assertStatement(offer.id, 550, lines) });
     expect(settled.status).toBe(200);
   });
 
@@ -1008,7 +985,7 @@ describe.if(HAS_PHYSICAL)("binding: goods used are charged on the household's si
     // verdict and of nothing else.
     const created = await call("POST", "/offers", physicalOffer());
     const offer = created.body as { id: string; candidates: { id: string }[] };
-    await call("POST", `/offers/${offer.id}/present`, {});
+    await call("POST", `/offers/${segment(offer.id)}/present`, {});
     const [first, second, ...rest] = offer.candidates;
     await decide(offer.id, {
       decisions: [
@@ -1017,7 +994,7 @@ describe.if(HAS_PHYSICAL)("binding: goods used are charged on the household's si
       ],
     });
     await delivered(offer.id);
-    await call("POST", `/offers/${offer.id}/recovery`, { returned: [], consumed: [second!.id] });
+    await call("POST", `/offers/${segment(offer.id)}/recovery`, { returned: [], consumed: [second!.id] });
     const refused = await settleSigned(offer.id, [first!.id]);
     expect(refused.status).toBe(422);
     expect((refused.body as { error: string }).error).toBe("not_disputable");
@@ -1030,31 +1007,30 @@ describe.if(HAS_PHYSICAL)("binding: goods used are charged on the household's si
     // household to sign; nothing accrues on the rail, and what is owed is
     // the merchant's to pursue.
     const household = freshHousehold();
-    const held = PRODUCTS[PRODUCTS.length - 1]!;
-    const shown = PRODUCTS.slice(0, -1);
+    const { initialCandidates, nextCandidates } = physicalOfferPair();
     const first = await call("POST", "/offers", physicalOffer({
       household,
-      candidates: shown.map((product, i) => ({ product, quantity: 1, predicted_conversion: 0.5, is_exploration: i === 0 })),
+      candidates: initialCandidates,
     }));
     expect(first.status).toBe(201);
     const one = first.body as { id: string; candidates: { id: string }[] };
-    await call("POST", `/offers/${one.id}/present`, {});
+    await call("POST", `/offers/${segment(one.id)}/present`, {});
     const [used, ...others] = one.candidates;
     await delivered(one.id);
-    await call("POST", `/offers/${one.id}/recovery`, { returned: others.map((c) => c.id), consumed: [used!.id] });
+    await call("POST", `/offers/${segment(one.id)}/recovery`, { returned: others.map((c) => c.id), consumed: [used!.id] });
 
     const second = await call("POST", "/offers", physicalOffer({
       household,
-      candidates: [held, ...shown].map((product, i) => ({ product, quantity: 1, predicted_conversion: 0.5, is_exploration: i === 0 })),
+      candidates: nextCandidates,
     }));
     expect(second.status).toBe(201);
     const two = second.body as { id: string };
-    const refused = await call("POST", `/offers/${two.id}/present`, {});
+    const refused = await call("POST", `/offers/${segment(two.id)}/present`, {});
     expect(refused.status).toBe(422);
     expect((refused.body as { error: string }).error).toBe("statement_unsigned");
 
     expect((await settleSigned(one.id)).status).toBe(200);
-    const presented = await call("POST", `/offers/${two.id}/present`, {});
+    const presented = await call("POST", `/offers/${segment(two.id)}/present`, {});
     expect(presented.status).toBe(200);
   });
 
@@ -1064,10 +1040,10 @@ describe.if(HAS_PHYSICAL)("binding: goods used are charged on the household's si
     // not already signed for.
     const created = await call("POST", "/offers", physicalOffer());
     const offer = created.body as { id: string; candidates: { id: string }[] };
-    await call("POST", `/offers/${offer.id}/present`, {});
+    await call("POST", `/offers/${segment(offer.id)}/present`, {});
     await delivered(offer.id);
-    await call("POST", `/offers/${offer.id}/recovery`, { returned: offer.candidates.map((c) => c.id), consumed: [] });
-    const settled = await call("POST", `/offers/${offer.id}/settle`, {});
+    await call("POST", `/offers/${segment(offer.id)}/recovery`, { returned: offer.candidates.map((c) => c.id), consumed: [] });
+    const settled = await call("POST", `/offers/${segment(offer.id)}/settle`, {});
     expect(settled.status).toBe(200);
     expect((settled.body as { confirmation: string | null }).confirmation).toBeNull();
   });
@@ -1082,10 +1058,10 @@ describe.if(HAS_PHYSICAL)("binding: what the statement screen owes (§6.5, §10a
       expires_at: number;
       candidates: { id: string; product: string; unit_price: number }[];
     };
-    await call("POST", `/offers/${offer.id}/present`, {});
+    await call("POST", `/offers/${segment(offer.id)}/present`, {});
     const [first, ...rest] = offer.candidates;
     await delivered(offer.id);
-    await call("POST", `/offers/${offer.id}/recovery`, {
+    await call("POST", `/offers/${segment(offer.id)}/recovery`, {
       returned: rest.map((c) => c.id),
       consumed: [first!.id],
     });
@@ -1098,7 +1074,7 @@ describe.if(HAS_PHYSICAL)("binding: what the statement screen owes (§6.5, §10a
     // the sale, and a merchant's stated application period is measured against
     // it. It was missing until a refutation pass asked.
     const offer = await collectedBox();
-    const statement = await call("GET", `/offers/${offer.id}/statement`);
+    const statement = await call("GET", `/offers/${segment(offer.id)}/statement`);
     expect(statement.status).toBe(200);
     expect((statement.body as { expires_at: number }).expires_at).toBe(offer.expires_at);
   });
@@ -1111,7 +1087,7 @@ describe.if(HAS_PHYSICAL)("binding: what the statement screen owes (§6.5, §10a
     // implementation that reordered, summarised or translated the seller's
     // statements passed. Found by a refutation pass the same night.
     const offer = await collectedBox();
-    const statement = await call("GET", `/offers/${offer.id}/statement`);
+    const statement = await call("GET", `/offers/${segment(offer.id)}/statement`);
     const blocks = (statement.body as { disclosures: { merchant: string; product: string | null; items: { label: string; value: string }[]; version: string; signature: string }[] }).disclosures;
     const mine = blocks.find((b) => b.merchant === DISCLOSURE.merchant && b.product === null);
     expect(mine).toBeDefined();
@@ -1127,10 +1103,10 @@ describe.if(HAS_PHYSICAL)("binding: what the statement screen owes (§6.5, §10a
     // used, so §6.5's block holds over that household with nothing to sign.
     const created = await call("POST", "/offers", physicalOffer());
     const offer = created.body as { id: string; candidates: { id: string }[] };
-    await call("POST", `/offers/${offer.id}/present`, {});
+    await call("POST", `/offers/${segment(offer.id)}/present`, {});
     await delivered(offer.id);
     // Every real item is named, so the stranger is the one rule broken.
-    const refused = await call("POST", `/offers/${offer.id}/recovery`, {
+    const refused = await call("POST", `/offers/${segment(offer.id)}/recovery`, {
       returned: offer.candidates.map((c) => c.id),
       consumed: ["not-a-candidate-of-this-offer"],
     });
@@ -1158,26 +1134,26 @@ describe.if(HAS_PHYSICAL)("binding: what the statement screen owes (§6.5, §10a
     // no identity root endorsed. That is beside the point being tested and is
     // the only second presenter the suite is given.
     const household = freshHousehold();
-    const held = PRODUCTS[PRODUCTS.length - 1]!;
-    const shown = PRODUCTS.slice(0, -1);
+    const { initialCandidates, nextCandidates } = physicalOfferPair();
     const first = await call("POST", "/offers", physicalOffer({
       household,
-      candidates: shown.map((product, i) => ({ product, quantity: 1, predicted_conversion: 0.5, is_exploration: i === 0 })),
+      candidates: initialCandidates,
     }));
     expect(first.status).toBe(201);
     const one = first.body as { id: string; candidates: { id: string }[] };
-    await call("POST", `/offers/${one.id}/present`, {});
+    await call("POST", `/offers/${segment(one.id)}/present`, {});
     const [used, ...others] = one.candidates;
     await delivered(one.id);
-    await call("POST", `/offers/${one.id}/recovery`, { returned: others.map((c) => c.id), consumed: [used!.id] });
+    await call("POST", `/offers/${segment(one.id)}/recovery`, { returned: others.map((c) => c.id), consumed: [used!.id] });
 
     // The same presenter is stopped, and its refusal carries no offer id.
     const mine = await call("POST", "/offers", physicalOffer({
       household,
-      candidates: [held, ...shown].map((product, i) => ({ product, quantity: 1, predicted_conversion: 0.5, is_exploration: i === 0 })),
+      candidates: nextCandidates,
     }));
+    expect(mine.status).toBe(201);
     const two = mine.body as { id: string };
-    const refused = await call("POST", `/offers/${two.id}/present`, {});
+    const refused = await call("POST", `/offers/${segment(two.id)}/present`, {});
     expect(refused.status).toBe(422);
     expect((refused.body as { error: string }).error).toBe("statement_unsigned");
     expect(refused.text).not.toContain(one.id);
@@ -1186,11 +1162,11 @@ describe.if(HAS_PHYSICAL)("binding: what the statement screen owes (§6.5, §10a
     const theirs = await call("POST", "/offers", physicalOffer({
       household,
       config_version: CONFIG_VERSION_UNROOTED,
-      candidates: PRODUCTS_UNROOTED.map((product, i) => ({ product, quantity: 1, predicted_conversion: 0.5, is_exploration: i === 0 })),
+      candidates: PRODUCTS_UNROOTED.map((product) => ({ product, quantity: 1, predicted_conversion: 0.5, is_exploration: true })),
     }));
     expect(theirs.status).toBe(201);
     const three = theirs.body as { id: string };
-    expect((await call("POST", `/offers/${three.id}/present`, {})).status).toBe(200);
+    expect((await call("POST", `/offers/${segment(three.id)}/present`, {})).status).toBe(200);
 
     expect((await settleSigned(one.id)).status).toBe(200);
   });
@@ -1211,37 +1187,38 @@ describe.if(HAS_PHYSICAL)("binding: what the statement screen owes (§6.5, §10a
     const own = await ownMandate({ cooling_seconds: 3600 });
     const household = own.household;
     const mandate = own.mandate.id;
-    const held = PRODUCTS[PRODUCTS.length - 1]!;
-    const shown = PRODUCTS.slice(0, -1);
+    const { initialCandidates, nextCandidates } = physicalOfferPair(2);
     const first = await call("POST", "/offers", physicalOffer({
       household,
       mandate,
-      candidates: shown.map((product, i) => ({ product, quantity: 1, predicted_conversion: 0.5, is_exploration: i === 0 })),
+      candidates: initialCandidates,
     }));
+    expect(first.status).toBe(201);
     const one = first.body as { id: string; candidates: { id: string }[] };
-    await call("POST", `/offers/${one.id}/present`, {});
+    await call("POST", `/offers/${segment(one.id)}/present`, {});
     const [used, ...others] = one.candidates;
     const kept = others.pop()!;
     expect((await decide(one.id, { decisions: [{ candidate: kept.id, valence: "kept", kept_as: "self" }] })).status).toBe(200);
     await delivered(one.id);
-    expect((await call("POST", `/offers/${one.id}/recovery`, { returned: others.map((c) => c.id), consumed: [used!.id] })).status).toBe(200);
+    expect((await call("POST", `/offers/${segment(one.id)}/recovery`, { returned: others.map((c) => c.id), consumed: [used!.id] })).status).toBe(200);
     // The household cannot take the decision back once the box is collected,
     // although its window is still open.
-    const taken = await call("DELETE", `/offers/${one.id}/decisions`, undefined);
+    const taken = await call("DELETE", `/offers/${segment(one.id)}/decisions`, undefined);
     expect(taken.status).toBe(409);
     expect((taken.body as { error: string }).error).toBe("not_withdrawable");
     // The presenter cannot withdraw a decided box either.
-    expect((await call("POST", `/offers/${one.id}/withdraw`, {})).status).toBe(409);
+    expect((await call("POST", `/offers/${segment(one.id)}/withdraw`, {})).status).toBe(409);
     // So the next box is held until the household settles the first.
     const second = await call("POST", "/offers", physicalOffer({
       household,
       mandate,
-      candidates: [held, ...shown].map((product, i) => ({ product, quantity: 1, predicted_conversion: 0.5, is_exploration: i === 0 })),
+      candidates: nextCandidates,
     }));
+    expect(second.status).toBe(201);
     const two = second.body as { id: string };
-    expect((await call("POST", `/offers/${two.id}/present`, {})).status).toBe(422);
+    expect((await call("POST", `/offers/${segment(two.id)}/present`, {})).status).toBe(422);
     expect((await settleSigned(one.id)).status).toBe(200);
-    expect((await call("POST", `/offers/${two.id}/present`, {})).status).toBe(200);
+    expect((await call("POST", `/offers/${segment(two.id)}/present`, {})).status).toBe(200);
   });
 
   test("a box whose only collection line is missing does not hold the next one (question 46)", async () => {
@@ -1250,17 +1227,17 @@ describe.if(HAS_PHYSICAL)("binding: what the statement screen owes (§6.5, §10a
     // missing line, so it waits for the household's signature without
     // stopping the presenter's next delivery.
     const household = freshHousehold();
-    const held = PRODUCTS[PRODUCTS.length - 1]!;
-    const shown = PRODUCTS.slice(0, -1);
+    const { initialCandidates, nextCandidates } = physicalOfferPair();
     const first = await call("POST", "/offers", physicalOffer({
       household,
-      candidates: shown.map((product, i) => ({ product, quantity: 1, predicted_conversion: 0.5, is_exploration: i === 0 })),
+      candidates: initialCandidates,
     }));
+    expect(first.status).toBe(201);
     const one = first.body as { id: string; candidates: { id: string }[] };
-    await call("POST", `/offers/${one.id}/present`, {});
+    await call("POST", `/offers/${segment(one.id)}/present`, {});
     const [gone, ...others] = one.candidates;
     await delivered(one.id);
-    expect((await call("POST", `/offers/${one.id}/recovery`, {
+    expect((await call("POST", `/offers/${segment(one.id)}/recovery`, {
       returned: others.map((c) => c.id),
       consumed: [],
       missing: [gone!.id],
@@ -1268,10 +1245,11 @@ describe.if(HAS_PHYSICAL)("binding: what the statement screen owes (§6.5, §10a
     })).status).toBe(200);
     const second = await call("POST", "/offers", physicalOffer({
       household,
-      candidates: [held, ...shown].map((product, i) => ({ product, quantity: 1, predicted_conversion: 0.5, is_exploration: i === 0 })),
+      candidates: nextCandidates,
     }));
+    expect(second.status).toBe(201);
     const two = second.body as { id: string };
-    expect((await call("POST", `/offers/${two.id}/present`, {})).status).toBe(200);
+    expect((await call("POST", `/offers/${segment(two.id)}/present`, {})).status).toBe(200);
   });
 
   test("a gift is proposed at nothing on the statement, as it settles", async () => {
@@ -1284,14 +1262,14 @@ describe.if(HAS_PHYSICAL)("binding: what the statement screen owes (§6.5, §10a
     (body.candidates as Record<string, unknown>[])[0]!.given_by = "maker-a";
     const created = await call("POST", "/offers", body);
     const offer = created.body as { id: string; candidates: { id: string; given_by: string | null }[] };
-    await call("POST", `/offers/${offer.id}/present`, {});
+    await call("POST", `/offers/${segment(offer.id)}/present`, {});
     const [gift, second, ...rest] = offer.candidates;
     await delivered(offer.id);
-    await call("POST", `/offers/${offer.id}/recovery`, {
+    await call("POST", `/offers/${segment(offer.id)}/recovery`, {
       returned: rest.map((c) => c.id),
       consumed: [gift!.id, second!.id],
     });
-    const statement = await call("GET", `/offers/${offer.id}/statement`);
+    const statement = await call("GET", `/offers/${segment(offer.id)}/statement`);
     const line = (statement.body as { lines: { candidate: string; amount: number; given_by: string | null }[] })
       .lines.find((l) => l.candidate === gift!.id)!;
     expect(line.given_by).toBe("maker-a");
@@ -1348,9 +1326,9 @@ describe.if(HAS_PHYSICAL)("binding: the statement carries the carriage, so there
     // statement the goods have by definition been delivered and collected.
     const created = await call("POST", "/offers", physicalOffer());
     const offer = created.body as { id: string; candidates: { id: string }[] };
-    await call("POST", `/offers/${offer.id}/present`, {});
+    await call("POST", `/offers/${segment(offer.id)}/present`, {});
     const [used, ...rest] = offer.candidates;
-    await call("POST", `/offers/${offer.id}/recovery`, {
+    await call("POST", `/offers/${segment(offer.id)}/recovery`, {
       returned: rest.map((c) => c.id),
       consumed: [used!.id],
     });
@@ -1362,7 +1340,7 @@ describe.if(HAS_PHYSICAL)("binding: the statement carries the carriage, so there
     await delivered(offer.id, 0);
     const settled = await settleSigned(offer.id);
     expect(settled.status).toBe(200);
-    const statement = await call("GET", `/offers/${offer.id}/statement`);
+    const statement = await call("GET", `/offers/${segment(offer.id)}/statement`);
     expect((statement.body as { carriage: number | null }).carriage).toBe(0);
   });
 
@@ -1371,12 +1349,12 @@ describe.if(HAS_PHYSICAL)("binding: the statement carries the carriage, so there
     // screen owes the statute anything.
     const created = await call("POST", "/offers", physicalOffer());
     const offer = created.body as { id: string; candidates: { id: string }[] };
-    await call("POST", `/offers/${offer.id}/present`, {});
-    await call("POST", `/offers/${offer.id}/recovery`, {
+    await call("POST", `/offers/${segment(offer.id)}/present`, {});
+    await call("POST", `/offers/${segment(offer.id)}/recovery`, {
       returned: offer.candidates.map((c) => c.id),
       consumed: [],
     });
-    expect((await call("POST", `/offers/${offer.id}/settle`, {})).status).toBe(200);
+    expect((await call("POST", `/offers/${segment(offer.id)}/settle`, {})).status).toBe(200);
   });
 
   test("an import cannot rewrite a recorded carriage either", async () => {
@@ -1390,7 +1368,7 @@ describe.if(HAS_PHYSICAL)("binding: the statement carries the carriage, so there
     const created = await call("POST", "/offers", physicalOffer());
     const offer = created.body as { id: string; household: string };
     const code = `dc-imp-${offer.id.slice(0, 8)}`;
-    expect((await call("POST", `/offers/${offer.id}/delivery`, { carriage: 500, code, status: "placed" })).status).toBe(201);
+    expect((await call("POST", `/offers/${segment(offer.id)}/delivery`, { carriage: 500, code, status: "placed" })).status).toBe(201);
     const imported = await call("POST", `/households/${encodeURIComponent(offer.household)}/import`, {
       // The route refuses anything that is not an export (`http.ts` checks the
       // format before it reads a field), so the shape is an export carrying
@@ -1399,7 +1377,7 @@ describe.if(HAS_PHYSICAL)("binding: the statement carries the carriage, so there
       deliveries: [{ offer: offer.id, carriage: 800, code, status: "delivered", updated_at: Date.now() }],
     });
     expect([409, 422]).toContain(imported.status);
-    const read = await call("GET", `/offers/${offer.id}/delivery`);
+    const read = await call("GET", `/offers/${segment(offer.id)}/delivery`);
     expect((read.body as { carriage: number }).carriage).toBe(500);
   });
 
@@ -1415,16 +1393,16 @@ describe.if(HAS_PHYSICAL)("binding: the statement carries the carriage, so there
     const created = await call("POST", "/offers", physicalOffer());
     const offer = created.body as { id: string };
     const code = `dc-fix-${offer.id.slice(0, 8)}`;
-    expect((await call("POST", `/offers/${offer.id}/delivery`, { carriage: 500, code, status: "placed" })).status).toBe(201);
-    const moved = await call("POST", `/offers/${offer.id}/delivery`, { carriage: 500, code, status: "delivered" });
+    expect((await call("POST", `/offers/${segment(offer.id)}/delivery`, { carriage: 500, code, status: "placed" })).status).toBe(201);
+    const moved = await call("POST", `/offers/${segment(offer.id)}/delivery`, { carriage: 500, code, status: "delivered" });
     expect(moved.status).toBe(201);
-    const changed = await call("POST", `/offers/${offer.id}/delivery`, { carriage: 800, code, status: "delivered" });
+    const changed = await call("POST", `/offers/${segment(offer.id)}/delivery`, { carriage: 800, code, status: "delivered" });
     expect(changed.status).toBe(422);
     // §16.6, extended 2026-09-13 to every refusal the specification names:
     // a probe that checks only the status certifies that something was
     // refused and not that the person can tell which rule refused it.
     expect((changed.body as { error: string }).error).toBe("carriage_fixed");
-    const read = await call("GET", `/offers/${offer.id}/delivery`);
+    const read = await call("GET", `/offers/${segment(offer.id)}/delivery`);
     expect((read.body as { carriage: number }).carriage).toBe(500);
   });
 });
@@ -1448,21 +1426,21 @@ describe.if(HAS_PHYSICAL)("binding: a set nobody signed is not a set anyone can 
     // goods charged to nobody.
     const created = await call("POST", "/offers", physicalOffer());
     const offer = created.body as { id: string; candidates: { id: string }[] };
-    await call("POST", `/offers/${offer.id}/present`, {});
+    await call("POST", `/offers/${segment(offer.id)}/present`, {});
     const [used, ...rest] = offer.candidates;
     await delivered(offer.id);
-    await call("POST", `/offers/${offer.id}/recovery`, {
+    await call("POST", `/offers/${segment(offer.id)}/recovery`, {
       returned: rest.map((c) => c.id),
       consumed: [used!.id],
     });
-    const read = await call("GET", `/offers/${offer.id}`);
+    const read = await call("GET", `/offers/${segment(offer.id)}`);
     expect((read.body as { state: string }).state).toBe("decided");
 
-    const taken = await call("DELETE", `/offers/${offer.id}/decisions`);
+    const taken = await call("DELETE", `/offers/${segment(offer.id)}/decisions`);
     expect(taken.status).toBe(409);
     expect((taken.body as { error: string }).error).toBe("not_withdrawable");
     // And it is still the box it was, so the household can still sign it.
-    expect((await call("GET", `/offers/${offer.id}`)).body).toMatchObject({ state: "decided" });
+    expect((await call("GET", `/offers/${segment(offer.id)}`)).body).toMatchObject({ state: "decided" });
     expect((await settleSigned(offer.id)).status).toBe(200);
   });
 });
@@ -1484,10 +1462,10 @@ describe.if(HAS_PHYSICAL)("binding: a signature is an application, and applying 
     // the reference hub.
     const created = await call("POST", "/offers", physicalOffer());
     const offer = created.body as { id: string; candidates: { id: string }[] };
-    await call("POST", `/offers/${offer.id}/present`, {});
+    await call("POST", `/offers/${segment(offer.id)}/present`, {});
     const [used, ...rest] = offer.candidates;
     await delivered(offer.id);
-    await call("POST", `/offers/${offer.id}/recovery`, {
+    await call("POST", `/offers/${segment(offer.id)}/recovery`, {
       returned: rest.map((c) => c.id),
       consumed: [used!.id],
     });
@@ -1499,10 +1477,10 @@ describe.if(HAS_PHYSICAL)("binding: a signature is an application, and applying 
     expect(second.status).toBe(409);
     expect((second.body as { error: string }).error).toBe("already_settled");
     // And the settlement that stands is the first one, untouched.
-    const read = await call("GET", `/offers/${offer.id}/settlement`);
+    const read = await call("GET", `/offers/${segment(offer.id)}/settlement`);
     expect((read.body as { disputed_amount: number }).disputed_amount).toBe(0);
     // A caller that only asks still gets what stands.
-    const asked = await call("POST", `/offers/${offer.id}/settle`, {});
+    const asked = await call("POST", `/offers/${segment(offer.id)}/settle`, {});
     expect(asked.status).toBe(200);
     expect((asked.body as { receipt: string }).receipt).toBe((first.body as { receipt: string }).receipt);
   });
@@ -1516,22 +1494,22 @@ describe.if(HAS_PHYSICAL)("binding: what a collection named each line travels be
     // which. A hub drew one sentence covering both.
     const created = await call("POST", "/offers", physicalOffer({ expires_at: soon(60_000) }));
     const offer = created.body as { id: string; household: string; presenter: string; candidates: { id: string }[] };
-    await call("POST", `/offers/${offer.id}/present`, {});
+    await call("POST", `/offers/${segment(offer.id)}/present`, {});
     const perCandidate: Record<string, unknown> = {};
     for (const c of offer.candidates) {
       perCandidate[c.id] = { alternatives: ["the same thing in a smaller tin"], argument_against: "you have one already" };
     }
-    await call("POST", `/offers/${offer.id}/deliberation`, {
+    await call("POST", `/offers/${segment(offer.id)}/deliberation`, {
       per_candidate: perCandidate,
       excluded: [],
       mandate: { kind: "individual", scope: "this offer", lapses_at: null },
     });
     const [used, gone, ...back] = offer.candidates;
-    const before = await call("GET", `/offers/${offer.id}`);
+    const before = await call("GET", `/offers/${segment(offer.id)}`);
     expect((before.body as { candidates: { collected_as: unknown }[] }).candidates.every((c) => c.collected_as === null)).toBe(true);
 
     await delivered(offer.id);
-    const collected = await call("POST", `/offers/${offer.id}/recovery`, {
+    const collected = await call("POST", `/offers/${segment(offer.id)}/recovery`, {
       returned: back.map((c) => c.id),
       consumed: [used!.id],
       missing: [gone!.id],
@@ -1543,11 +1521,11 @@ describe.if(HAS_PHYSICAL)("binding: what a collection named each line travels be
     const named = (body: unknown) =>
       Object.fromEntries((body as { candidates: { id: string; collected_as: string | null }[] }).candidates.map((c) => [c.id, c.collected_as]));
 
-    expect(named((await call("GET", `/offers/${offer.id}`)).body)).toEqual(expected);
+    expect(named((await call("GET", `/offers/${segment(offer.id)}`)).body)).toEqual(expected);
     const listed = await call("GET", `/offers?household=${encodeURIComponent(offer.household)}&presenter=${encodeURIComponent(offer.presenter)}`);
     const row = (listed.body as { offers: { id: string }[] }).offers.find((o) => o.id === offer.id);
     expect(named(row)).toEqual(expected);
-    const approval = await call("GET", `/offers/${offer.id}/approval`);
+    const approval = await call("GET", `/offers/${segment(offer.id)}/approval`);
     expect(approval.status).toBe(200);
     expect(named(approval.body)).toEqual(expected);
   });
@@ -1557,9 +1535,9 @@ describe.if(HAS_PHYSICAL)("binding: what a collection named each line travels be
     // a line nobody collected, and never one the collection found missing.
     const created = await call("POST", "/offers", physicalOffer({ expires_at: soon(EXPIRY_MS) }));
     const offer = created.body as { id: string };
-    await call("POST", `/offers/${offer.id}/present`, {});
+    await call("POST", `/offers/${segment(offer.id)}/present`, {});
     await sleep(EXPIRY_MS + GRACE_MS + 500);
-    const read = await call("GET", `/offers/${offer.id}`);
+    const read = await call("GET", `/offers/${segment(offer.id)}`);
     const candidates = (read.body as { candidates: { valence: string; collected_as: string | null }[] }).candidates;
     expect(candidates.every((c) => c.valence === "lost" && c.collected_as === null)).toBe(true);
   });
